@@ -1,0 +1,4444 @@
+--!strict
+-- Vienxor V21.2 — Custom-Camera Compatible + 80% FOV Slowdown + Feedforward Predictive Magnet + Cyberdeck GUI
+-- Standard Roblox Studio Luau LocalScript
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local TweenService = game:GetService("TweenService")
+local ContentProvider = game:GetService("ContentProvider")
+local AssetService = game:GetService("AssetService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- CONSTANTS & MATH UTILITIES
+-- ═════════════════════════════════════════════════════════════════════════════
+local RENDER_STEP_NAME = "VienxorFOVMagnetAndSlowdown"
+local RENDER_PRIORITY = Enum.RenderPriority.Last.Value
+local MAX_PITCH_RAD = math.rad(80)
+local MAX_RAYCAST_PIERCES = 8
+local TARGET_SCAN_INTERVAL = 0.03
+local BASE_REFERENCE_FOV = 70.0
+local HALF_REF_FOV_TAN = math.tan(math.rad(BASE_REFERENCE_FOV) * 0.5)
+local MAX_PREDICT_SPEED = 260.0
+local MAX_PREDICT_OFFSET = 65.0
+
+local PARTICLE_LIGHT_EMISSION = 1.0
+local FLAME_FLIPBOOK_ID = "rbxassetid://110213824754933"
+local FLAME_BRIGHTNESS = 3.5 + PARTICLE_LIGHT_EMISSION * 1.5
+local FLIPBOOK_COLS = 8
+local FLIPBOOK_ROWS = 8
+local FLIPBOOK_TOTAL_FRAMES = FLIPBOOK_COLS * FLIPBOOK_ROWS
+local FLIPBOOK_SHEET_SIZE = 1024
+local FLIPBOOK_CELL_SIZE = FLIPBOOK_SHEET_SIZE / FLIPBOOK_COLS
+
+local DOT_PARTICLE_ID = "rbxassetid://17311953004"
+local DOT_BRIGHTNESS = 3.5 + PARTICLE_LIGHT_EMISSION * 1.5
+
+local ROOT_PART_CANDIDATES = {
+	"HumanoidRootPart",
+	"UpperTorso",
+	"Torso",
+	"LowerTorso",
+	"Body",
+	"Core",
+	"Chest",
+	"Center",
+	"Main",
+	"Hitbox",
+	"Root",
+}
+
+local HEAD_PART_CANDIDATES = {
+	"Head",
+	"Skull",
+	"Face",
+	"Helmet",
+	"Eye",
+	"Eyes",
+	"Neck",
+	"UpperTorso",
+	"Torso",
+	"Top",
+}
+
+local Icons = {
+	Crosshair = "rbxassetid://10734977012",
+	Eye = "rbxassetid://10723346959",
+	Aperture = "rbxassetid://10709761889",
+	Info = "rbxassetid://10723415903",
+	Minus = "rbxassetid://10734896206",
+	Plus = "rbxassetid://10734924532",
+	Scan = "rbxassetid://10734933222",
+	Standby = "rbxassetid://10723343491",
+	Check = "rbxassetid://10709790644",
+	Zap = "rbxassetid://10747384394",
+	Sparkles = "rbxassetid://10734966248",
+}
+
+local function IsFinite(n: any): boolean
+	return type(n) == "number" and n == n and n > -math.huge and n < math.huge
+end
+
+local function SafePos(v: any): Vector3?
+	if typeof(v) ~= "Vector3" then
+		return nil
+	end
+	if not (IsFinite(v.X) and IsFinite(v.Y) and IsFinite(v.Z)) then
+		return nil
+	end
+	return v
+end
+
+local function WrapAngle(rad: number): number
+	return math.atan2(math.sin(rad), math.cos(rad))
+end
+
+local function ExpAlpha(dt: number, rate: number): number
+	return 1 - math.exp(-math.max(dt, 0) * math.max(rate, 0))
+end
+
+local function Smoothstep(edge0: number, edge1: number, x: number): number
+	local t = math.clamp((x - edge0) / math.max(edge1 - edge0, 1e-5), 0, 1)
+	return t * t * (3 - 2 * t)
+end
+
+local function ApplyFlipbookFrame(img: ImageLabel, frameIdx: number, mirrorX: boolean)
+	local col = frameIdx % FLIPBOOK_COLS
+	local row = math.floor(frameIdx / FLIPBOOK_COLS)
+	local yOff = row * FLIPBOOK_CELL_SIZE
+	if mirrorX then
+		img.ImageRectOffset = Vector2.new((col + 1) * FLIPBOOK_CELL_SIZE, yOff)
+		img.ImageRectSize = Vector2.new(-FLIPBOOK_CELL_SIZE, FLIPBOOK_CELL_SIZE)
+	else
+		img.ImageRectOffset = Vector2.new(col * FLIPBOOK_CELL_SIZE, yOff)
+		img.ImageRectSize = Vector2.new(FLIPBOOK_CELL_SIZE, FLIPBOOK_CELL_SIZE)
+	end
+end
+
+local function StripBlackBackgroundFromAsset(assetId: string, forceKeying: boolean, lightEmission: number): any?
+	local ok, editable = pcall(function()
+		local content = (Content :: any).fromUri(assetId)
+		return (AssetService :: any):CreateEditableImageAsync(content)
+	end)
+	if not ok or not editable then
+		return nil
+	end
+
+	local procOk, contentObj = pcall(function()
+		local size: Vector2 = editable.Size
+		local w = math.floor(size.X)
+		local h = math.floor(size.Y)
+		if w <= 0 or h <= 0 then
+			return nil
+		end
+
+		local buf: buffer = editable:ReadPixelsBuffer(Vector2.zero, size)
+		local byteLen = buffer.len(buf)
+		local emission = math.clamp(lightEmission, 0, 1)
+		local alphaPower = 1.0 + emission * 0.65
+
+		local shouldKey = forceKeying or emission > 0
+		if not shouldKey then
+			local corners = {
+				0,
+				(w - 1) * 4,
+				((h - 1) * w) * 4,
+				((h - 1) * w + (w - 1)) * 4,
+			}
+			for _, cOff in ipairs(corners) do
+				if cOff >= 0 and cOff <= byteLen - 4 then
+					local r = buffer.readu8(buf, cOff)
+					local g = buffer.readu8(buf, cOff + 1)
+					local b = buffer.readu8(buf, cOff + 2)
+					local a = buffer.readu8(buf, cOff + 3)
+					if a >= 245 and math.max(r, g, b) <= 20 then
+						shouldKey = true
+						break
+					end
+				end
+			end
+		end
+
+		if shouldKey then
+			for offset = 0, byteLen - 4, 4 do
+				local r = buffer.readu8(buf, offset)
+				local g = buffer.readu8(buf, offset + 1)
+				local b = buffer.readu8(buf, offset + 2)
+				local a = buffer.readu8(buf, offset + 3)
+
+				local luma = math.max(r, g, b)
+				local baseNorm = (luma * a) / 65025.0
+				local shapedNorm = if baseNorm > 0 then (baseNorm ^ alphaPower) else 0
+				local newAlpha = math.floor(shapedNorm * 255 + 0.5)
+
+				if newAlpha <= 2 or luma <= 2 then
+					buffer.writeu8(buf, offset, 0)
+					buffer.writeu8(buf, offset + 1, 0)
+					buffer.writeu8(buf, offset + 2, 0)
+					buffer.writeu8(buf, offset + 3, 0)
+				else
+					local invLuma = 255 / luma
+					buffer.writeu8(buf, offset, math.min(255, math.floor(r * invLuma + 0.5)))
+					buffer.writeu8(buf, offset + 1, math.min(255, math.floor(g * invLuma + 0.5)))
+					buffer.writeu8(buf, offset + 2, math.min(255, math.floor(b * invLuma + 0.5)))
+					buffer.writeu8(buf, offset + 3, math.min(255, newAlpha))
+				end
+			end
+			editable:WritePixelsBuffer(Vector2.zero, size, buf)
+		end
+
+		return (Content :: any).fromObject(editable)
+	end)
+
+	if procOk and contentObj then
+		return contentObj
+	end
+	return nil
+end
+
+local function CreateProceduralSoftDotContent(texSize: number, lightEmission: number): any?
+	local ok, contentObj = pcall(function()
+		local size = Vector2.new(texSize, texSize)
+		local editable = (AssetService :: any):CreateEditableImage({ Size = size })
+		local buf = buffer.create(texSize * texSize * 4)
+		local center = (texSize - 1) * 0.5
+		local maxRadius = center - 1.0
+		local emission = math.clamp(lightEmission, 0, 1)
+		local alphaPower = 2.0 + emission * 1.4
+
+		for y = 0, texSize - 1 do
+			for x = 0, texSize - 1 do
+				local dx = x - center
+				local dy = y - center
+				local distNorm = math.sqrt(dx * dx + dy * dy) / maxRadius
+				local offset = (y * texSize + x) * 4
+
+				if distNorm >= 1.0 then
+					buffer.writeu8(buf, offset, 0)
+					buffer.writeu8(buf, offset + 1, 0)
+					buffer.writeu8(buf, offset + 2, 0)
+					buffer.writeu8(buf, offset + 3, 0)
+				else
+					local falloff = (1.0 - distNorm * distNorm)
+					local alpha = math.clamp(math.floor((falloff ^ alphaPower) * 255 + 0.5), 0, 255)
+					buffer.writeu8(buf, offset, 255)
+					buffer.writeu8(buf, offset + 1, 255)
+					buffer.writeu8(buf, offset + 2, 255)
+					buffer.writeu8(buf, offset + 3, alpha)
+				end
+			end
+		end
+
+		editable:WritePixelsBuffer(Vector2.zero, size, buf)
+		return (Content :: any).fromObject(editable)
+	end)
+
+	if ok and contentObj then
+		return contentObj
+	end
+	return nil
+end
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- CONFIGURATION
+-- ═════════════════════════════════════════════════════════════════════════════
+local Config = {
+	SlowdownEnabled = true,
+	SlowdownPct = 80,
+	MagnetEnabled = true,
+	MagnetStrength = 65,
+	PredictionEnabled = true,
+	PredictionFactor = 0.09,
+	ShowPredictionDot = true,
+	FOVRadius = 20,
+	FOVScaleByCam = true,
+	TargetPart = "Head",
+	WallCheck = true,
+	TeamCheck = false,
+	BotDetection = true,
+
+	FOVVisible = true,
+	FOVColor = Color3.fromRGB(255, 64, 78),
+
+	ESPEnabled = false,
+	ESPBox = true,
+	ESPTracer = false,
+	ESPName = true,
+	ESPTeamCheck = false,
+	ESPColor = Color3.fromRGB(255, 255, 255),
+}
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- CONNECTION & LIFECYCLE MANAGER
+-- ═════════════════════════════════════════════════════════════════════════════
+local CleanupConnections: { RBXScriptConnection } = {}
+local CleanupInstances: { Instance } = {}
+local ActiveUITouches: { [InputObject]: boolean } = {}
+
+local function TrackConnection(conn: RBXScriptConnection): RBXScriptConnection
+	table.insert(CleanupConnections, conn)
+	return conn
+end
+
+local function TrackInstance<T>(inst: T): T
+	table.insert(CleanupInstances, inst :: any)
+	return inst
+end
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- CAMERA LIFECYCLE MANAGER
+-- ═════════════════════════════════════════════════════════════════════════════
+local ActiveCamera: Camera? = workspace.CurrentCamera
+local CameraChangedCallbacks: { () -> () } = {}
+
+local function OnCameraChanged(fn: () -> ())
+	table.insert(CameraChangedCallbacks, fn)
+end
+
+local function ClearCameraAssistAttributes(cam: Camera?)
+	if not cam or not cam.Parent then
+		return
+	end
+	cam:SetAttribute("VienxorSlowdownScale", 1.0)
+	cam:SetAttribute("VienxorMagnetYaw", 0.0)
+	cam:SetAttribute("VienxorMagnetPitch", 0.0)
+	cam:SetAttribute("VienxorHasTarget", false)
+end
+
+local function RefreshCamera()
+	local current = workspace.CurrentCamera
+	if current ~= ActiveCamera then
+		ClearCameraAssistAttributes(ActiveCamera)
+		ActiveCamera = current
+		for _, cb in ipairs(CameraChangedCallbacks) do
+			cb()
+		end
+	end
+end
+
+TrackConnection(workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(RefreshCamera))
+
+local function GetActiveCamera(): Camera?
+	if not ActiveCamera or not ActiveCamera.Parent then
+		RefreshCamera()
+	end
+	return ActiveCamera
+end
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- LOCAL PLAYER ALIVE / DEAD TRACKER
+-- ═════════════════════════════════════════════════════════════════════════════
+local IsLocalPlayerDead = false
+local LocalCharConns: { RBXScriptConnection } = {}
+
+local function DisconnectLocalCharConns()
+	for i = #LocalCharConns, 1, -1 do
+		LocalCharConns[i]:Disconnect()
+		LocalCharConns[i] = nil
+	end
+end
+
+local function BindLocalHumanoid(hum: Humanoid)
+	IsLocalPlayerDead = (hum.Health <= 0 or hum:GetState() == Enum.HumanoidStateType.Dead)
+
+	table.insert(
+		LocalCharConns,
+		hum.Died:Connect(function()
+			IsLocalPlayerDead = true
+		end)
+	)
+
+	table.insert(
+		LocalCharConns,
+		hum.HealthChanged:Connect(function(hp: number)
+			if hp <= 0 then
+				IsLocalPlayerDead = true
+			end
+		end)
+	)
+end
+
+local function BindLocalCharacter(char: Model?)
+	DisconnectLocalCharConns()
+	if not char or not char.Parent then
+		IsLocalPlayerDead = true
+		return
+	end
+
+	IsLocalPlayerDead = false
+
+	local existingHum = char:FindFirstChildOfClass("Humanoid")
+	if existingHum then
+		BindLocalHumanoid(existingHum)
+	else
+		table.insert(
+			LocalCharConns,
+			char.ChildAdded:Connect(function(child: Instance)
+				if child:IsA("Humanoid") then
+					BindLocalHumanoid(child)
+				end
+			end)
+		)
+	end
+end
+
+TrackConnection(LocalPlayer.CharacterAdded:Connect(BindLocalCharacter))
+TrackConnection(LocalPlayer.CharacterRemoving:Connect(function()
+	DisconnectLocalCharConns()
+	IsLocalPlayerDead = true
+end))
+BindLocalCharacter(LocalPlayer.Character)
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- UNIVERSAL RIG & BODYPART RESOLVER
+-- ═════════════════════════════════════════════════════════════════════════════
+type CachedRigParts = {
+	Root: BasePart?,
+	Head: BasePart?,
+	LastScan: number,
+}
+
+local RigPartCache: { [Model]: CachedRigParts } = {}
+
+local function ClearRigCacheForModel(model: Model?)
+	if model then
+		RigPartCache[model] = nil
+	end
+end
+
+local function IsBodyBasePart(part: BasePart): boolean
+	return part:FindFirstAncestorWhichIsA("Accessory") == nil
+end
+
+local function FindNamedPartInCharacter(char: Model, name: string, bodyOnly: boolean): BasePart?
+	local direct = char:FindFirstChild(name)
+	if direct and direct:IsA("BasePart") and (not bodyOnly or IsBodyBasePart(direct)) then
+		return direct
+	end
+	local nested = char:FindFirstChild(name, true)
+	if nested and nested:IsA("BasePart") and (not bodyOnly or IsBodyBasePart(nested)) then
+		return nested
+	end
+	return nil
+end
+
+local function CollectCharacterBodyParts(char: Model): { BasePart }
+	local bodyParts: { BasePart } = {}
+	local allParts: { BasePart } = {}
+	for _, desc in ipairs(char:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			table.insert(allParts, desc)
+			if IsBodyBasePart(desc) then
+				table.insert(bodyParts, desc)
+			end
+		end
+	end
+	return if #bodyParts > 0 then bodyParts else allParts
+end
+
+local function ComputeRigParts(char: Model, hum: Humanoid?): (BasePart?, BasePart?)
+	local resolvedHum = hum or char:FindFirstChildOfClass("Humanoid")
+
+	local rootPart: BasePart? = nil
+
+	if resolvedHum and resolvedHum.RootPart and resolvedHum.RootPart:IsDescendantOf(char) then
+		rootPart = resolvedHum.RootPart
+	end
+
+	if not rootPart and char.PrimaryPart and char.PrimaryPart:IsDescendantOf(char) then
+		rootPart = char.PrimaryPart
+	end
+
+	if not rootPart then
+		for _, candidateName in ipairs(ROOT_PART_CANDIDATES) do
+			local found = FindNamedPartInCharacter(char, candidateName, true)
+			if found then
+				rootPart = found
+				break
+			end
+		end
+	end
+
+	local bodyParts: { BasePart }? = nil
+	if not rootPart then
+		bodyParts = CollectCharacterBodyParts(char)
+		local bestVol = -1.0
+		for _, part in ipairs(bodyParts) do
+			local sz = part.Size
+			local vol = sz.X * sz.Y * sz.Z
+			if vol > bestVol then
+				bestVol = vol
+				rootPart = part
+			end
+		end
+	end
+
+	local headPart: BasePart? = nil
+	for _, candidateName in ipairs(HEAD_PART_CANDIDATES) do
+		local found = FindNamedPartInCharacter(char, candidateName, true)
+		if found then
+			headPart = found
+			break
+		end
+	end
+
+	if not headPart then
+		local parts = bodyParts or CollectCharacterBodyParts(char)
+		local refPos = if rootPart then SafePos(rootPart.Position) else nil
+		local refUp = if rootPart then rootPart.CFrame.UpVector else Vector3.yAxis
+		local bestHeight = -math.huge
+
+		for _, part in ipairs(parts) do
+			local pPos = SafePos(part.Position)
+			if pPos then
+				local relH = if refPos then (pPos - refPos):Dot(refUp) else pPos.Y
+				local topEdge = relH + part.Size.Y * 0.5
+				if topEdge > bestHeight then
+					bestHeight = topEdge
+					headPart = part
+				end
+			end
+		end
+	end
+
+	if not rootPart then
+		rootPart = headPart
+	end
+	if not headPart then
+		headPart = rootPart
+	end
+
+	return rootPart, headPart
+end
+
+local function ResolveRigParts(char: Model, hum: Humanoid?): (BasePart?, BasePart?)
+	local cached = RigPartCache[char]
+	local now = os.clock()
+
+	if cached then
+		local rootValid = (cached.Root ~= nil and cached.Root.Parent ~= nil and cached.Root:IsDescendantOf(char))
+		local headValid = (cached.Head ~= nil and cached.Head.Parent ~= nil and cached.Head:IsDescendantOf(char))
+		if rootValid and headValid then
+			return cached.Root, cached.Head
+		end
+		if (now - cached.LastScan) < 0.25 and (rootValid or headValid) then
+			return cached.Root or cached.Head, cached.Head or cached.Root
+		end
+	end
+
+	local rootPart, headPart = ComputeRigParts(char, hum)
+	RigPartCache[char] = {
+		Root = rootPart,
+		Head = headPart,
+		LastScan = now,
+	}
+	return rootPart, headPart
+end
+
+local function ResolveTargetPart(char: Model, hum: Humanoid?): BasePart?
+	local rootPart, headPart = ResolveRigParts(char, hum)
+	if Config.TargetPart == "Head" then
+		return headPart or rootPart
+	elseif Config.TargetPart == "HumanoidRootPart" then
+		return rootPart or headPart
+	end
+
+	local customDirect = FindNamedPartInCharacter(char, Config.TargetPart, false)
+	if customDirect then
+		return customDirect
+	end
+	return headPart or rootPart
+end
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- CHARACTER & NPC / BOT LIFECYCLE TRACKER
+-- ═════════════════════════════════════════════════════════════════════════════
+local PlayerCharacters: { [Model]: Player } = {}
+local TrackedBots: { [Model]: Humanoid } = {}
+
+local function FindOwningCharacter(inst: Instance?): (Model?, Humanoid?)
+	local cur: Instance? = inst
+	while cur and cur ~= workspace do
+		if cur:IsA("Model") then
+			if PlayerCharacters[cur] ~= nil or TrackedBots[cur] ~= nil then
+				local hum = TrackedBots[cur] or cur:FindFirstChildOfClass("Humanoid")
+				return cur, hum
+			end
+			local hum = cur:FindFirstChildOfClass("Humanoid")
+			if hum then
+				return cur, hum
+			end
+		end
+		cur = cur.Parent
+	end
+	return nil, nil
+end
+
+local function IsPlayerModel(model: Model): boolean
+	if PlayerCharacters[model] ~= nil then
+		return true
+	end
+	local owner = Players:GetPlayerFromCharacter(model)
+	if owner then
+		PlayerCharacters[model] = owner
+		TrackedBots[model] = nil
+		return true
+	end
+	return false
+end
+
+local function RegisterPlayerCharacter(plr: Player, char: Model?)
+	if not char then
+		return
+	end
+	PlayerCharacters[char] = plr
+	TrackedBots[char] = nil
+	ClearRigCacheForModel(char)
+end
+
+local function UnregisterPlayerCharacter(char: Model?)
+	if char then
+		PlayerCharacters[char] = nil
+		ClearRigCacheForModel(char)
+	end
+end
+
+local function BindPlayerLifecycle(plr: Player)
+	if plr.Character then
+		RegisterPlayerCharacter(plr, plr.Character)
+	end
+	TrackConnection(plr.CharacterAdded:Connect(function(char: Model)
+		RegisterPlayerCharacter(plr, char)
+	end))
+	TrackConnection(plr.CharacterRemoving:Connect(function(char: Model)
+		UnregisterPlayerCharacter(char)
+	end))
+end
+
+for _, existingPlr in ipairs(Players:GetPlayers()) do
+	BindPlayerLifecycle(existingPlr)
+end
+
+TrackConnection(Players.PlayerAdded:Connect(BindPlayerLifecycle))
+TrackConnection(Players.PlayerRemoving:Connect(function(plr: Player)
+	if plr.Character then
+		UnregisterPlayerCharacter(plr.Character)
+	end
+end))
+
+local function TryRegisterBotFromHumanoid(inst: Instance)
+	if not inst:IsA("Humanoid") then
+		return
+	end
+	if inst.Health <= 0 or inst:GetState() == Enum.HumanoidStateType.Dead then
+		return
+	end
+	local model = inst.Parent
+	if not model or not model:IsA("Model") then
+		return
+	end
+	if model == LocalPlayer.Character or IsPlayerModel(model) then
+		return
+	end
+	TrackedBots[model] = inst
+	ClearRigCacheForModel(model)
+end
+
+local function TryUnregisterBot(inst: Instance)
+	if inst:IsA("Model") then
+		TrackedBots[inst] = nil
+		ClearRigCacheForModel(inst)
+	elseif inst:IsA("Humanoid") then
+		local parent = inst.Parent
+		if parent and parent:IsA("Model") then
+			TrackedBots[parent] = nil
+			ClearRigCacheForModel(parent)
+		end
+	end
+end
+
+local function InitialBotScan()
+	table.clear(TrackedBots)
+	table.clear(RigPartCache)
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("Humanoid") then
+			TryRegisterBotFromHumanoid(desc)
+		end
+	end
+end
+
+TrackConnection(workspace.DescendantAdded:Connect(function(desc: Instance)
+	if desc:IsA("Humanoid") then
+		TryRegisterBotFromHumanoid(desc)
+	elseif desc:IsA("BasePart") then
+		local ownerModel = FindOwningCharacter(desc.Parent)
+		if ownerModel then
+			ClearRigCacheForModel(ownerModel)
+		end
+	end
+end))
+
+TrackConnection(workspace.DescendantRemoving:Connect(function(desc: Instance)
+	TryUnregisterBot(desc)
+	if desc:IsA("BasePart") then
+		local ownerModel = FindOwningCharacter(desc.Parent)
+		if ownerModel then
+			ClearRigCacheForModel(ownerModel)
+		end
+	end
+end))
+
+if Config.BotDetection then
+	InitialBotScan()
+end
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- FOV TARGET DETECTION (RED CIRCLE CHECK + STICKINESS + WALL CHECK)
+-- ═════════════════════════════════════════════════════════════════════════════
+local TargetInFOV: BasePart? = nil
+local TargetScanTimer = 0.0
+local SmoothedFOVScale = 1.0
+
+local SharedRaycastParams = RaycastParams.new()
+SharedRaycastParams.FilterType = Enum.RaycastFilterType.Exclude
+SharedRaycastParams.IgnoreWater = true
+local RaycastIgnoreBuffer: { Instance } = {}
+
+local function ComputeEffectiveFOVRadius(cam: Camera, dt: number): number
+	local baseRadius = Config.FOVRadius
+	local desiredScale = 1.0
+
+	if Config.FOVScaleByCam then
+		local camFOV = cam.FieldOfView
+		if IsFinite(camFOV) and camFOV > 1 and camFOV < 175 then
+			local halfTan = math.tan(math.rad(camFOV) * 0.5)
+			if halfTan > 1e-4 then
+				desiredScale = math.clamp(HALF_REF_FOV_TAN / halfTan, 0.35, 4.5)
+			end
+		end
+	end
+
+	local safeDT = math.clamp(IsFinite(dt) and dt or (1 / 60), 1 / 360, 0.25)
+	SmoothedFOVScale += (desiredScale - SmoothedFOVScale) * ExpAlpha(safeDT, 18.0)
+
+	local vp = cam.ViewportSize
+	local maxScreenRadius = (vp.X > 0 and vp.Y > 0) and (math.max(vp.X, vp.Y) * 0.95) or 1200
+	return math.clamp(baseRadius * SmoothedFOVScale, 10, maxScreenRadius)
+end
+
+local function IsTargetVisible(cam: Camera, part: BasePart, targetChar: Model): boolean
+	if not Config.WallCheck then
+		return true
+	end
+	local targetPos = SafePos(part.Position)
+	if not targetPos then
+		return false
+	end
+
+	local origin = cam.CFrame.Position
+	local direction = targetPos - origin
+	if direction.Magnitude < 0.25 then
+		return true
+	end
+
+	table.clear(RaycastIgnoreBuffer)
+	if LocalPlayer.Character then
+		table.insert(RaycastIgnoreBuffer, LocalPlayer.Character)
+	end
+
+	for _ = 1, MAX_RAYCAST_PIERCES do
+		SharedRaycastParams.FilterDescendantsInstances = RaycastIgnoreBuffer
+		local result = workspace:Raycast(origin, direction, SharedRaycastParams)
+		if not result then
+			return true
+		end
+		local hit = result.Instance
+		if hit:IsDescendantOf(targetChar) then
+			return true
+		end
+		local isTransparent = hit.Transparency > 0 or hit.Material == Enum.Material.Glass
+		if (not hit.CanCollide) or isTransparent then
+			table.insert(RaycastIgnoreBuffer, hit)
+		else
+			return false
+		end
+	end
+
+	return false
+end
+
+local function FindTargetInsideCircle(cam: Camera, radiusPx: number, currentSticky: BasePart?): BasePart?
+	local myChar = LocalPlayer.Character
+	local vp = cam.ViewportSize
+	if vp.X <= 0 or vp.Y <= 0 then
+		return nil
+	end
+
+	local cx, cy = vp.X * 0.5, vp.Y * 0.5
+	local bestPart: BasePart? = nil
+	local bestScore = math.huge
+
+	local function checkCharacter(char: Model, knownHum: Humanoid?)
+		if not char.Parent or char == myChar then
+			return
+		end
+		local hum = knownHum or char:FindFirstChildOfClass("Humanoid")
+		if not hum or hum.Health <= 0 or hum:GetState() == Enum.HumanoidStateType.Dead then
+			return
+		end
+		local part = ResolveTargetPart(char, hum)
+		if not part then
+			return
+		end
+		local worldPos = SafePos(part.Position)
+		if not worldPos then
+			return
+		end
+
+		local sp, onScreen = cam:WorldToViewportPoint(worldPos)
+		if not onScreen or not (IsFinite(sp.X) and IsFinite(sp.Y) and IsFinite(sp.Z)) or sp.Z <= 0 then
+			return
+		end
+
+		local dx = sp.X - cx
+		local dy = sp.Y - cy
+		local screenDist = math.sqrt(dx * dx + dy * dy)
+		if screenDist > radiusPx then
+			return
+		end
+
+		if not IsTargetVisible(cam, part, char) then
+			return
+		end
+
+		local stickyBonus = (part == currentSticky) and -24.0 or 0.0
+		local score = screenDist + stickyBonus
+		if score < bestScore then
+			bestScore = score
+			bestPart = part
+		end
+	end
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr == LocalPlayer then
+			continue
+		end
+		if Config.TeamCheck and LocalPlayer.Team ~= nil and plr.Team == LocalPlayer.Team then
+			continue
+		end
+		if plr.Character then
+			checkCharacter(plr.Character, nil)
+		end
+	end
+
+	if Config.BotDetection then
+		for botModel, botHum in pairs(TrackedBots) do
+			if not botModel.Parent or not botHum.Parent or botHum.Health <= 0 then
+				TrackedBots[botModel] = nil
+				ClearRigCacheForModel(botModel)
+			elseif IsPlayerModel(botModel) then
+				TrackedBots[botModel] = nil
+			else
+				checkCharacter(botModel, botHum)
+			end
+		end
+	end
+
+	return bestPart
+end
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- JITTER-FREE 80% SENSITIVITY SLOWDOWN + FAST FEEDFORWARD PREDICTIVE MAGNET
+-- ═════════════════════════════════════════════════════════════════════════════
+local CamAssist = {
+	hasAnchor = false,
+	lastFinalYaw = 0.0,
+	lastFinalPitch = 0.0,
+	lastCamPos = nil :: Vector3?,
+	activeSlowdown = 0.0,
+	activeMagnet = 0.0,
+	emaFPS = 60.0,
+	activityEnergy = 0.0,
+	trackedPart = nil :: BasePart?,
+	lastTargetPos = nil :: Vector3?,
+	smoothedVel = Vector3.zero,
+	predictedWorldPos = nil :: Vector3?,
+}
+
+local function CamAssist_ResetTargetTracking()
+	CamAssist.trackedPart = nil
+	CamAssist.lastTargetPos = nil
+	CamAssist.smoothedVel = Vector3.zero
+	CamAssist.predictedWorldPos = nil
+end
+
+local function CamAssist_Reset()
+	CamAssist.hasAnchor = false
+	CamAssist.lastCamPos = nil
+	CamAssist.activeSlowdown = 0.0
+	CamAssist.activeMagnet = 0.0
+	CamAssist.activityEnergy = 0.0
+	CamAssist_ResetTargetTracking()
+end
+
+OnCameraChanged(CamAssist_Reset)
+
+local function GetCharacterReferenceVelocity(targetPart: BasePart): Vector3
+	local char, hum = FindOwningCharacter(targetPart)
+	if char then
+		local root = ResolveRigParts(char, hum)
+		if root then
+			local rVel = SafePos(root.AssemblyLinearVelocity)
+			if rVel then
+				return rVel
+			end
+		end
+	end
+	return SafePos(targetPart.AssemblyLinearVelocity) or Vector3.zero
+end
+
+local function ComputePredictedTargetPos(targetPart: BasePart, rawPos: Vector3, safeDT: number): Vector3
+	local physVel = GetCharacterReferenceVelocity(targetPart)
+	if physVel.Magnitude > MAX_PREDICT_SPEED then
+		physVel = physVel.Unit * MAX_PREDICT_SPEED
+	end
+
+	if CamAssist.trackedPart ~= targetPart then
+		CamAssist.trackedPart = targetPart
+		CamAssist.lastTargetPos = rawPos
+		CamAssist.smoothedVel = physVel
+	else
+		local measuredVel = physVel
+		if CamAssist.lastTargetPos and safeDT > 1e-4 then
+			local delta = rawPos - CamAssist.lastTargetPos
+			if delta.Magnitude < 25.0 then
+				local derivedVel = delta / safeDT
+				if derivedVel.Magnitude > MAX_PREDICT_SPEED then
+					derivedVel = derivedVel.Unit * MAX_PREDICT_SPEED
+				end
+				if physVel.Magnitude > 0.5 then
+					measuredVel = derivedVel * 0.75 + physVel * 0.25
+				else
+					measuredVel = derivedVel
+				end
+			else
+				CamAssist.smoothedVel = physVel
+			end
+		end
+		CamAssist.lastTargetPos = rawPos
+		CamAssist.smoothedVel = CamAssist.smoothedVel:Lerp(measuredVel, ExpAlpha(safeDT, 28.0))
+	end
+
+	if not Config.PredictionEnabled or Config.PredictionFactor <= 0 then
+		return rawPos
+	end
+
+	local leadFactor = math.clamp(Config.PredictionFactor, 0.0, 1.0)
+	local offset = CamAssist.smoothedVel * leadFactor
+	if offset.Magnitude > MAX_PREDICT_OFFSET then
+		offset = offset.Unit * MAX_PREDICT_OFFSET
+	end
+
+	return rawPos + offset
+end
+
+local function DirectionToYawPitch(dir: Vector3): (number, number)
+	local unit = dir.Unit
+	local yaw = math.atan2(-unit.X, -unit.Z)
+	local pitch = math.clamp(math.asin(math.clamp(unit.Y, -1, 1)), -MAX_PITCH_RAD, MAX_PITCH_RAD)
+	return yaw, pitch
+end
+
+local function ShouldOrbitAroundFocus(cam: Camera, focusPos: Vector3): boolean
+	if cam.CameraType == Enum.CameraType.Scriptable then
+		return false
+	end
+	local myChar = LocalPlayer.Character
+	if not myChar then
+		return false
+	end
+	local root, head = ResolveRigParts(myChar, nil)
+	if head then
+		local hPos = SafePos(head.Position)
+		if hPos and (focusPos - hPos).Magnitude <= 4.5 then
+			return true
+		end
+	end
+	if root then
+		local rPos = SafePos(root.Position)
+		if rPos and (focusPos - rPos).Magnitude <= 6.5 then
+			return true
+		end
+	end
+	return false
+end
+
+local function StepCameraSlowdownAndMagnet(cam: Camera, dt: number, targetPart: BasePart?, radiusPx: number)
+	local safeDT = math.clamp(IsFinite(dt) and dt or (1 / 60), 1 / 360, 0.25)
+	local instFPS = math.clamp(1.0 / safeDT, 10.0, 360.0)
+	CamAssist.emaFPS += (instFPS - CamAssist.emaFPS) * ExpAlpha(safeDT, 6.0)
+
+	local curCF = cam.CFrame
+	local curPos = SafePos(curCF.Position)
+	local curPitch, curYaw = curCF:ToEulerAnglesYXZ()
+
+	if not (curPos and IsFinite(curPitch) and IsFinite(curYaw)) then
+		CamAssist_Reset()
+		ClearCameraAssistAttributes(cam)
+		return
+	end
+
+	local rawTargetPos: Vector3? = nil
+	if targetPart and targetPart.Parent and not IsLocalPlayerDead then
+		rawTargetPos = SafePos(targetPart.Position)
+	end
+	local hasTarget = (rawTargetPos ~= nil and targetPart ~= nil)
+
+	local aimTargetPos: Vector3? = nil
+	if hasTarget and targetPart and rawTargetPos then
+		aimTargetPos = ComputePredictedTargetPos(targetPart, rawTargetPos, safeDT)
+		CamAssist.predictedWorldPos = aimTargetPos
+	else
+		CamAssist_ResetTargetTracking()
+	end
+
+	local desiredSlowdown = (Config.SlowdownEnabled and hasTarget)
+		and math.clamp(Config.SlowdownPct / 100, 0.0, 0.95)
+		or 0.0
+	local desiredMagnet = (Config.MagnetEnabled and hasTarget)
+		and math.clamp(Config.MagnetStrength / 100, 0.0, 1.0)
+		or 0.0
+
+	CamAssist.activeSlowdown += (desiredSlowdown - CamAssist.activeSlowdown) * ExpAlpha(safeDT, 24.0)
+	CamAssist.activeMagnet += (desiredMagnet - CamAssist.activeMagnet) * ExpAlpha(safeDT, 34.0)
+
+	local speedScale = 1.0 - CamAssist.activeSlowdown
+
+	if not CamAssist.hasAnchor then
+		CamAssist.lastFinalYaw = curYaw
+		CamAssist.lastFinalPitch = curPitch
+		CamAssist.lastCamPos = curPos
+		CamAssist.hasAnchor = true
+		cam:SetAttribute("VienxorSlowdownScale", speedScale)
+		cam:SetAttribute("VienxorMagnetYaw", 0.0)
+		cam:SetAttribute("VienxorMagnetPitch", 0.0)
+		cam:SetAttribute("VienxorHasTarget", hasTarget)
+		return
+	end
+
+	local rawDeltaYaw = WrapAngle(curYaw - CamAssist.lastFinalYaw)
+	local rawDeltaPitch = curPitch - CamAssist.lastFinalPitch
+	local posJump = CamAssist.lastCamPos and (curPos - CamAssist.lastCamPos).Magnitude or 0.0
+
+	if math.abs(rawDeltaYaw) > 0.85 or math.abs(rawDeltaPitch) > 0.85 or posJump > 18.0 then
+		CamAssist.lastFinalYaw = curYaw
+		CamAssist.lastFinalPitch = curPitch
+		CamAssist.lastCamPos = curPos
+		cam:SetAttribute("VienxorSlowdownScale", speedScale)
+		cam:SetAttribute("VienxorMagnetYaw", 0.0)
+		cam:SetAttribute("VienxorMagnetPitch", 0.0)
+		cam:SetAttribute("VienxorHasTarget", hasTarget)
+		return
+	end
+
+	local rawAngSpeed = math.sqrt(rawDeltaYaw * rawDeltaYaw + rawDeltaPitch * rawDeltaPitch) / safeDT
+	local normEnergy = math.clamp(rawAngSpeed / 2.2, 0.0, 1.2)
+	CamAssist.activityEnergy += (normEnergy - CamAssist.activityEnergy) * ExpAlpha(safeDT, 16.0)
+
+	if CamAssist.activeSlowdown <= 0.001 and CamAssist.activeMagnet <= 0.001 then
+		CamAssist.lastFinalYaw = curYaw
+		CamAssist.lastFinalPitch = curPitch
+		CamAssist.lastCamPos = curPos
+		cam:SetAttribute("VienxorSlowdownScale", 1.0)
+		cam:SetAttribute("VienxorMagnetYaw", 0.0)
+		cam:SetAttribute("VienxorMagnetPitch", 0.0)
+		cam:SetAttribute("VienxorHasTarget", false)
+		return
+	end
+
+	local slowedYaw = CamAssist.lastFinalYaw + rawDeltaYaw * speedScale
+	local slowedPitch = math.clamp(CamAssist.lastFinalPitch + rawDeltaPitch * speedScale, -MAX_PITCH_RAD, MAX_PITCH_RAD)
+
+	local slowedRot = CFrame.fromEulerAnglesYXZ(slowedPitch, slowedYaw, 0)
+	local focusPos = SafePos(cam.Focus.Position)
+	local localOrbitOffset: Vector3? = nil
+	local refCamPos = curPos
+
+	if focusPos and ShouldOrbitAroundFocus(cam, focusPos) then
+		local focusOffsetWorld = curPos - focusPos
+		if focusOffsetWorld.Magnitude > 0.35 and focusOffsetWorld.Magnitude < 80.0 then
+			localOrbitOffset = curCF:VectorToObjectSpace(focusOffsetWorld)
+			refCamPos = focusPos + slowedRot:VectorToWorldSpace(localOrbitOffset)
+		end
+	end
+
+	local finalYaw = slowedYaw
+	local finalPitch = slowedPitch
+	local appliedStepYaw = 0.0
+	local appliedStepPitch = 0.0
+
+	if CamAssist.activeMagnet > 0.001 and rawTargetPos and aimTargetPos then
+		local toRaw = rawTargetPos - refCamPos
+		local toPred = aimTargetPos - refCamPos
+
+		if toRaw.Magnitude > 0.05 and toPred.Magnitude > 0.05 then
+			local edgeFeather = 1.0
+			local sp, onScreen = cam:WorldToViewportPoint(rawTargetPos)
+			if onScreen and IsFinite(sp.X) and IsFinite(sp.Y) then
+				local vp = cam.ViewportSize
+				local screenDist = math.sqrt((sp.X - vp.X * 0.5) ^ 2 + (sp.Y - vp.Y * 0.5) ^ 2)
+				local normR = math.clamp(screenDist / math.max(radiusPx, 1), 0.0, 1.0)
+				edgeFeather = 1.0 - 0.25 * Smoothstep(0.80, 1.0, normR)
+			end
+
+			local rawYaw, rawPitch = DirectionToYawPitch(toRaw)
+			local predYaw, predPitch = DirectionToYawPitch(toPred)
+
+			local leadAngleYaw = WrapAngle(predYaw - rawYaw)
+			local leadAnglePitch = predPitch - rawPitch
+
+			local baseErrYaw = WrapAngle(rawYaw - slowedYaw)
+			local baseErrPitch = rawPitch - slowedPitch
+
+			local pullRate = (2.8 + CamAssist.activeMagnet * 18.5) * edgeFeather
+			local baseAlpha = ExpAlpha(safeDT, pullRate)
+
+			local leadAlpha = (Config.PredictionEnabled and Config.PredictionFactor > 0)
+				and (ExpAlpha(safeDT, (20.0 + CamAssist.activeMagnet * 28.0)) * math.clamp(CamAssist.activeMagnet * 2.0, 0.5, 1.0) * edgeFeather)
+				or 0.0
+
+			local stepYaw = baseErrYaw * baseAlpha + leadAngleYaw * leadAlpha
+			local stepPitch = baseErrPitch * baseAlpha + leadAnglePitch * leadAlpha
+
+			local hasLead = (Config.PredictionEnabled and Config.PredictionFactor > 0 and (math.abs(leadAngleYaw) + math.abs(leadAnglePitch)) > 1e-4)
+			local maxMagSpeed = (hasLead and (1.9 + CamAssist.activeMagnet * 6.8) or (1.1 + CamAssist.activeMagnet * 4.9)) * edgeFeather
+			local maxStep = maxMagSpeed * safeDT
+			local stepMag = math.sqrt(stepYaw * stepYaw + stepPitch * stepPitch)
+			if stepMag > maxStep and stepMag > 1e-6 then
+				local clampScale = maxStep / stepMag
+				stepYaw *= clampScale
+				stepPitch *= clampScale
+			end
+
+			appliedStepYaw = stepYaw
+			appliedStepPitch = stepPitch
+			finalYaw = slowedYaw + stepYaw
+			finalPitch = math.clamp(slowedPitch + stepPitch, -MAX_PITCH_RAD, MAX_PITCH_RAD)
+		end
+	end
+
+	local finalRot = CFrame.fromEulerAnglesYXZ(finalPitch, finalYaw, 0)
+	local finalPos = (focusPos and localOrbitOffset)
+		and (focusPos + finalRot:VectorToWorldSpace(localOrbitOffset))
+		or curPos
+
+	cam.CFrame = CFrame.new(finalPos) * finalRot
+
+	cam:SetAttribute("VienxorSlowdownScale", speedScale)
+	cam:SetAttribute("VienxorMagnetYaw", appliedStepYaw)
+	cam:SetAttribute("VienxorMagnetPitch", appliedStepPitch)
+	cam:SetAttribute("VienxorHasTarget", hasTarget)
+
+	CamAssist.lastFinalYaw = finalYaw
+	CamAssist.lastFinalPitch = finalPitch
+	CamAssist.lastCamPos = finalPos
+end
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- OVERLAY SCREENGUI (RED FOV CIRCLE + PREDICTION DOT + POOLED SEPARATED ESP)
+-- ═════════════════════════════════════════════════════════════════════════════
+local OverlayGui = TrackInstance(Instance.new("ScreenGui"))
+OverlayGui.Name = "VienxorFOVOverlay"
+OverlayGui.ResetOnSpawn = false
+OverlayGui.IgnoreGuiInset = true
+OverlayGui.DisplayOrder = 10
+OverlayGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+OverlayGui.Parent = PlayerGui
+
+local FOVCircle = Instance.new("Frame")
+FOVCircle.Name = "FOVRing"
+FOVCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+FOVCircle.BackgroundColor3 = Config.FOVColor
+FOVCircle.BackgroundTransparency = 0.96
+FOVCircle.Position = UDim2.fromScale(0.5, 0.5)
+FOVCircle.Visible = false
+FOVCircle.Active = false
+FOVCircle.Selectable = false
+FOVCircle.Parent = OverlayGui
+
+local FOVCorner = Instance.new("UICorner")
+FOVCorner.CornerRadius = UDim.new(1, 0)
+FOVCorner.Parent = FOVCircle
+
+local FOVStroke = Instance.new("UIStroke")
+FOVStroke.Thickness = 1.5
+FOVStroke.Color = Config.FOVColor
+FOVStroke.Parent = FOVCircle
+
+local PredictionDot = Instance.new("Frame")
+PredictionDot.Name = "PredictionLeadDot"
+PredictionDot.AnchorPoint = Vector2.new(0.5, 0.5)
+PredictionDot.Size = UDim2.fromOffset(7, 7)
+PredictionDot.BackgroundColor3 = Color3.fromRGB(85, 240, 165)
+PredictionDot.BorderSizePixel = 0
+PredictionDot.Visible = false
+PredictionDot.Active = false
+PredictionDot.Selectable = false
+PredictionDot.ZIndex = 12
+PredictionDot.Parent = OverlayGui
+
+local PredDotCorner = Instance.new("UICorner")
+PredDotCorner.CornerRadius = UDim.new(1, 0)
+PredDotCorner.Parent = PredictionDot
+
+local PredDotStroke = Instance.new("UIStroke")
+PredDotStroke.Thickness = 1.2
+PredDotStroke.Color = Color3.fromRGB(14, 15, 20)
+PredDotStroke.Parent = PredictionDot
+
+local ESPContainer = Instance.new("Folder")
+ESPContainer.Name = "ActiveESP"
+ESPContainer.Parent = OverlayGui
+
+type ESPEntry = {
+	Box: Frame,
+	BoxStroke: UIStroke,
+	Tracer: Frame,
+	NameLabel: TextLabel,
+	CachedHum: Humanoid?,
+	CachedRoot: BasePart?,
+	CachedHead: BasePart?,
+}
+
+local ActiveESP: { [Model]: ESPEntry } = {}
+local ESPPool: { ESPEntry } = {}
+
+local function HideESPEntry(entry: ESPEntry)
+	entry.Box.Visible = false
+	entry.Tracer.Visible = false
+	entry.NameLabel.Visible = false
+end
+
+local function ReleaseESPEntry(char: Model)
+	local entry = ActiveESP[char]
+	if not entry then
+		return
+	end
+	HideESPEntry(entry)
+	entry.CachedHum = nil
+	entry.CachedRoot = nil
+	entry.CachedHead = nil
+	ActiveESP[char] = nil
+	table.insert(ESPPool, entry)
+end
+
+local function ClearAllESP()
+	for char in pairs(ActiveESP) do
+		ReleaseESPEntry(char)
+	end
+end
+
+local function DestroyPooledESP()
+	ClearAllESP()
+	for i = #ESPPool, 1, -1 do
+		local entry = ESPPool[i]
+		entry.Box:Destroy()
+		entry.Tracer:Destroy()
+		entry.NameLabel:Destroy()
+		ESPPool[i] = nil
+	end
+end
+
+local function GetOrCreateESPEntry(char: Model): ESPEntry
+	local existing = ActiveESP[char]
+	if existing then
+		return existing
+	end
+
+	local pooled = table.remove(ESPPool)
+	if pooled then
+		ActiveESP[char] = pooled
+		return pooled
+	end
+
+	local box = Instance.new("Frame")
+	box.Name = "ESPBox"
+	box.BackgroundTransparency = 1
+	box.BorderSizePixel = 0
+	box.Visible = false
+	box.Parent = ESPContainer
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Thickness = 1.5
+	stroke.Color = Config.ESPColor
+	stroke.Parent = box
+
+	local tracer = Instance.new("Frame")
+	tracer.Name = "ESPTracer"
+	tracer.AnchorPoint = Vector2.new(0.5, 0.5)
+	tracer.BorderSizePixel = 0
+	tracer.BackgroundColor3 = Config.ESPColor
+	tracer.Visible = false
+	tracer.Parent = ESPContainer
+
+	local nameLabel = Instance.new("TextLabel")
+	nameLabel.Name = "ESPName"
+	nameLabel.AnchorPoint = Vector2.new(0.5, 1)
+	nameLabel.Size = UDim2.fromOffset(180, 18)
+	nameLabel.BackgroundTransparency = 1
+	nameLabel.Font = Enum.Font.GothamSemibold
+	nameLabel.TextSize = 13
+	nameLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+	nameLabel.TextStrokeTransparency = 0.25
+	nameLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	nameLabel.Visible = false
+	nameLabel.Parent = ESPContainer
+
+	local entry: ESPEntry = {
+		Box = box,
+		BoxStroke = stroke,
+		Tracer = tracer,
+		NameLabel = nameLabel,
+		CachedHum = nil,
+		CachedRoot = nil,
+		CachedHead = nil,
+	}
+	ActiveESP[char] = entry
+	return entry
+end
+
+TrackConnection(Players.PlayerRemoving:Connect(function(plr: Player)
+	if plr.Character then
+		ReleaseESPEntry(plr.Character)
+	end
+end))
+
+local function StepESP(cam: Camera)
+	if not Config.ESPEnabled then
+		if next(ActiveESP) ~= nil then
+			ClearAllESP()
+		end
+		return
+	end
+
+	if not (Config.ESPBox or Config.ESPTracer or Config.ESPName) then
+		for _, entry in pairs(ActiveESP) do
+			HideESPEntry(entry)
+		end
+		return
+	end
+
+	local vp = cam.ViewportSize
+	if vp.X <= 0 or vp.Y <= 0 then
+		return
+	end
+	local tracerOriginX = vp.X * 0.5
+	local tracerOriginY = vp.Y
+	local col = Config.ESPColor
+	local myChar = LocalPlayer.Character
+
+	local seen: { [Model]: boolean } = {}
+
+	local function renderModel(char: Model, displayName: string, knownHum: Humanoid?)
+		if not char.Parent or char == myChar then
+			return
+		end
+
+		local entry = GetOrCreateESPEntry(char)
+
+		local hum = entry.CachedHum
+		if not (hum and hum.Parent == char) then
+			hum = knownHum or char:FindFirstChildOfClass("Humanoid")
+			entry.CachedHum = hum
+		end
+		if not hum or hum.Health <= 0 or hum:GetState() == Enum.HumanoidStateType.Dead then
+			HideESPEntry(entry)
+			return
+		end
+
+		local root = entry.CachedRoot
+		local head = entry.CachedHead
+		local rootValid = (root ~= nil and root.Parent ~= nil and root:IsDescendantOf(char))
+		local headValid = (head ~= nil and head.Parent ~= nil and head:IsDescendantOf(char))
+
+		if not rootValid or not headValid then
+			local resolvedRoot, resolvedHead = ResolveRigParts(char, hum)
+			root = resolvedRoot
+			head = resolvedHead
+			entry.CachedRoot = root
+			entry.CachedHead = head
+		end
+
+		if not root then
+			HideESPEntry(entry)
+			return
+		end
+
+		local rootPos = SafePos(root.Position)
+		if not rootPos then
+			HideESPEntry(entry)
+			return
+		end
+
+		seen[char] = true
+
+		local sp = cam:WorldToViewportPoint(rootPos)
+		if not (IsFinite(sp.X) and IsFinite(sp.Y) and IsFinite(sp.Z)) or sp.Z <= 0.1 then
+			HideESPEntry(entry)
+			return
+		end
+
+		if sp.X < -200 or sp.X > vp.X + 200 or sp.Y < -250 or sp.Y > vp.Y + 250 then
+			HideESPEntry(entry)
+			return
+		end
+
+		local headPos = if head then SafePos(head.Position) else nil
+		local headTopMargin = if head then math.max(head.Size.Y * 0.5 + 0.15, 0.5) else 2.0
+		local rootBotMargin = math.max(root.Size.Y * 0.5 + math.max(hum.HipHeight, 1.5), 2.5)
+
+		local topWorld = if headPos
+			then (headPos + Vector3.new(0, headTopMargin, 0))
+			else (rootPos + Vector3.new(0, math.max(root.Size.Y * 0.5 + 1.0, 2.15), 0))
+		local botWorld = rootPos - Vector3.new(0, rootBotMargin, 0)
+
+		local topSP = cam:WorldToViewportPoint(topWorld)
+		local botSP = cam:WorldToViewportPoint(botWorld)
+
+		local boxHeight = 36
+		local boxTopY = sp.Y - 18
+
+		if IsFinite(topSP.Y) and IsFinite(botSP.Y) and topSP.Z > 0.1 and botSP.Z > 0.1 then
+			boxHeight = math.clamp(math.abs(botSP.Y - topSP.Y), 8, vp.Y * 1.4)
+			boxTopY = math.min(topSP.Y, botSP.Y)
+		end
+
+		if Config.ESPBox then
+			local boxWidth = math.clamp(boxHeight * 0.55, 6, vp.X * 1.4)
+			entry.Box.Position = UDim2.fromOffset(sp.X - boxWidth * 0.5, boxTopY)
+			entry.Box.Size = UDim2.fromOffset(boxWidth, boxHeight)
+			entry.BoxStroke.Color = col
+			entry.Box.Visible = true
+		else
+			entry.Box.Visible = false
+		end
+
+		if Config.ESPTracer then
+			local dx = sp.X - tracerOriginX
+			local dy = sp.Y - tracerOriginY
+			local length = math.sqrt(dx * dx + dy * dy)
+			entry.Tracer.Position = UDim2.fromOffset((tracerOriginX + sp.X) * 0.5, (tracerOriginY + sp.Y) * 0.5)
+			entry.Tracer.Size = UDim2.fromOffset(length, 1.5)
+			entry.Tracer.Rotation = math.deg(math.atan2(dy, dx))
+			entry.Tracer.BackgroundColor3 = col
+			entry.Tracer.Visible = true
+		else
+			entry.Tracer.Visible = false
+		end
+
+		if Config.ESPName then
+			entry.NameLabel.Text = displayName
+			entry.NameLabel.TextColor3 = col
+			entry.NameLabel.Position = UDim2.fromOffset(sp.X, boxTopY - 4)
+			entry.NameLabel.Visible = true
+		else
+			entry.NameLabel.Visible = false
+		end
+	end
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr == LocalPlayer then
+			continue
+		end
+		if Config.ESPTeamCheck and LocalPlayer.Team ~= nil and plr.Team == LocalPlayer.Team then
+			continue
+		end
+		if plr.Character then
+			renderModel(plr.Character, plr.DisplayName ~= "" and plr.DisplayName or plr.Name, nil)
+		end
+	end
+
+	if Config.BotDetection then
+		for botModel, botHum in pairs(TrackedBots) do
+			if not botModel.Parent or not botHum.Parent or botHum.Health <= 0 then
+				TrackedBots[botModel] = nil
+				ClearRigCacheForModel(botModel)
+			elseif IsPlayerModel(botModel) then
+				TrackedBots[botModel] = nil
+			else
+				renderModel(botModel, botModel.Name, botHum)
+			end
+		end
+	end
+
+	for char in pairs(ActiveESP) do
+		if not seen[char] then
+			ReleaseESPEntry(char)
+		end
+	end
+end
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- POCKET-CYBERDECK GUI (PC, MOBILE & CONSOLE)
+-- ═════════════════════════════════════════════════════════════════════════════
+type ToggleRef = { Set: (boolean) -> () }
+type SliderRef = { Set: (number) -> () }
+type SwatchOption = { Name: string, Color: Color3 }
+
+local PlayUI = {}
+local SetHeaderLiveState: ((boolean) -> ())? = nil
+local StepUIAnimations: ((number) -> ())? = nil
+local TriggerBootSplash: ((string, { string }, number) -> ())? = nil
+
+do
+	local MenuGui = TrackInstance(Instance.new("ScreenGui"))
+	MenuGui.Name = "VienxorPlayUI"
+	MenuGui.ResetOnSpawn = false
+	MenuGui.IgnoreGuiInset = true
+	MenuGui.DisplayOrder = 20
+	MenuGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	MenuGui.Parent = PlayerGui
+
+	local Palette = {
+		Shell = Color3.fromRGB(18, 19, 25),
+		ShellGhost = Color3.fromRGB(13, 14, 19),
+		Deep = Color3.fromRGB(12, 13, 18),
+		Card = Color3.fromRGB(26, 28, 37),
+		CardHover = Color3.fromRGB(35, 37, 49),
+		Track = Color3.fromRGB(44, 46, 60),
+		Ink = Color3.fromRGB(244, 245, 250),
+		Muted = Color3.fromRGB(145, 150, 168),
+		Border = Color3.fromRGB(54, 57, 74),
+		Mint = Color3.fromRGB(85, 240, 165),
+	}
+
+	local SpringInfo = TweenInfo.new(0.24, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+	local JellyInfo = TweenInfo.new(0.30, Enum.EasingStyle.Elastic, Enum.EasingDirection.Out)
+	local SmoothInfo = TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	local ShutterOpenInfo = TweenInfo.new(0.28, Enum.EasingStyle.Quart, Enum.EasingDirection.Out)
+	local GhostSleepInfo = TweenInfo.new(0.55, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	local GhostWakeInfo = TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+	local TweenRegistry: { [string]: Tween } = {}
+	local TweenKeySeq = 0
+	local function AllocTweenKey(prefix: string): string
+		TweenKeySeq += 1
+		return prefix .. "_" .. tostring(TweenKeySeq)
+	end
+
+	local function SafeTween(key: string, obj: Instance, info: TweenInfo, props: { [string]: any }): Tween
+		local prev = TweenRegistry[key]
+		if prev then
+			pcall(function()
+				prev:Cancel()
+			end)
+		end
+		local tw = TweenService:Create(obj, info, props)
+		TweenRegistry[key] = tw
+		tw:Play()
+		return tw
+	end
+
+	local SCRAMBLE_CHARS = { "A", "B", "C", "E", "F", "H", "K", "M", "N", "R", "S", "V", "X", "Z", "0", "1", "7", "9" }
+
+	local function Round(parent: GuiObject, px: number): UICorner
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, px)
+		c.Parent = parent
+		return c
+	end
+
+	local function Stroke(parent: GuiObject, col: Color3, thick: number): UIStroke
+		local s = Instance.new("UIStroke")
+		s.Color = col
+		s.Thickness = thick
+		s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+		s.Parent = parent
+		return s
+	end
+
+	type ScrambleJob = {
+		Label: TextLabel,
+		TargetText: string,
+		Elapsed: number,
+		Duration: number,
+	}
+	local ActiveScrambles: { [TextLabel]: ScrambleJob } = {}
+
+	local function ScrambleText(label: TextLabel, finalText: string, duration: number?)
+		ActiveScrambles[label] = {
+			Label = label,
+			TargetText = finalText,
+			Elapsed = 0.0,
+			Duration = duration or 0.24,
+		}
+	end
+
+	local function SpawnIconPop(parent: GuiObject, xOffset: number, yOffset: number, col: Color3)
+		local popIcons = { Icons.Zap, Icons.Sparkles, Icons.Check }
+		local pop = Instance.new("ImageLabel")
+		pop.Size = UDim2.fromOffset(13, 13)
+		pop.Position = UDim2.fromOffset(xOffset, yOffset)
+		pop.BackgroundTransparency = 1
+		pop.Image = popIcons[math.random(1, #popIcons)]
+		pop.ImageColor3 = col
+		pop.ScaleType = Enum.ScaleType.Fit
+		pop.ZIndex = 15
+		pop.Parent = parent
+
+		local tw = TweenService:Create(pop, TweenInfo.new(0.42, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			Position = UDim2.fromOffset(xOffset + math.random(-8, 8), yOffset - 16),
+			ImageTransparency = 1,
+		})
+		tw.Completed:Connect(function()
+			if pop.Parent then
+				pop:Destroy()
+			end
+		end)
+		tw:Play()
+	end
+
+	local function SpawnShockwave(parent: GuiObject, col: Color3)
+		local wave = Instance.new("Frame")
+		wave.AnchorPoint = Vector2.new(0.5, 0.5)
+		wave.Position = UDim2.fromScale(0.5, 0.5)
+		wave.Size = UDim2.fromOffset(14, 14)
+		wave.BackgroundColor3 = col
+		wave.BackgroundTransparency = 0.72
+		wave.BorderSizePixel = 0
+		wave.ZIndex = 1
+		wave.Parent = parent
+		Round(wave, 99)
+
+		local tw = TweenService:Create(wave, TweenInfo.new(0.36, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			Size = UDim2.fromOffset(260, 260),
+			BackgroundTransparency = 1,
+		})
+		tw.Completed:Connect(function()
+			if wave.Parent then
+				wave:Destroy()
+			end
+		end)
+		tw:Play()
+	end
+
+	local FULL_W = 266
+	local FULL_H = 396
+	local SHELL_CORNER_RADIUS = 14
+	local FULL_SIZE = UDim2.fromOffset(FULL_W, FULL_H)
+	local MINI_SIZE = UDim2.fromOffset(192, 34)
+	local GHOST_MINI_SIZE = UDim2.fromOffset(174, 28)
+	local MINIMIZED_IDLE_DELAY = 5.0
+
+	local ActiveAccentColor: Color3 = Palette.Mint
+	local SmoothedAccentColor: Color3 = Palette.Mint
+	local AuraPhase = 0.0
+
+	local ShellWrap = Instance.new("Frame")
+	ShellWrap.Name = "PocketShellWrap"
+	ShellWrap.Position = UDim2.fromOffset(20, 82)
+	ShellWrap.Size = FULL_SIZE
+	ShellWrap.BackgroundTransparency = 1
+	ShellWrap.BorderSizePixel = 0
+	ShellWrap.ClipsDescendants = false
+	ShellWrap.Parent = MenuGui
+
+	local DropShadow = Instance.new("Frame")
+	DropShadow.Name = "DropShadow"
+	DropShadow.Size = UDim2.fromScale(1, 1)
+	DropShadow.BackgroundTransparency = 1
+	DropShadow.BorderSizePixel = 0
+	DropShadow.Active = false
+	DropShadow.Selectable = false
+	DropShadow.ZIndex = 0
+	DropShadow.Parent = ShellWrap
+
+	type ShadowLayerSpec = {
+		Frame: Frame,
+		Corner: UICorner,
+		Pad: number,
+		YOffset: number,
+		BaseAlpha: number,
+		AuraMix: number,
+	}
+
+	local SHADOW_RING_DEFS = {
+		{ Pad = 1.5, YOffset = 1.0, BaseAlpha = 0.34, AuraMix = 0.24 },
+		{ Pad = 3.5, YOffset = 1.5, BaseAlpha = 0.25, AuraMix = 0.28 },
+		{ Pad = 6.5, YOffset = 2.5, BaseAlpha = 0.18, AuraMix = 0.20 },
+		{ Pad = 10.5, YOffset = 3.5, BaseAlpha = 0.12, AuraMix = 0.12 },
+		{ Pad = 15.5, YOffset = 4.5, BaseAlpha = 0.07, AuraMix = 0.06 },
+		{ Pad = 21.0, YOffset = 5.5, BaseAlpha = 0.03, AuraMix = 0.02 },
+	}
+
+	local ShadowLayers: { ShadowLayerSpec } = {}
+	for i, def in ipairs(SHADOW_RING_DEFS) do
+		local ring = Instance.new("Frame")
+		ring.Name = "ShadowRing_" .. tostring(i)
+		ring.AnchorPoint = Vector2.new(0.5, 0.5)
+		ring.Position = UDim2.new(0.5, 0, 0.5, def.YOffset)
+		ring.Size = UDim2.new(1, def.Pad * 2, 1, def.Pad * 2)
+		ring.BackgroundColor3 = Color3.fromRGB(0, 0, 0):Lerp(Palette.Mint, def.AuraMix)
+		ring.BackgroundTransparency = 1 - def.BaseAlpha
+		ring.BorderSizePixel = 0
+		ring.Active = false
+		ring.Selectable = false
+		ring.ZIndex = 0
+		ring.Parent = DropShadow
+
+		local corner = Round(ring, math.floor(SHELL_CORNER_RADIUS + def.Pad + 0.5))
+
+		table.insert(ShadowLayers, {
+			Frame = ring,
+			Corner = corner,
+			Pad = def.Pad,
+			YOffset = def.YOffset,
+			BaseAlpha = def.BaseAlpha,
+			AuraMix = def.AuraMix,
+		})
+	end
+
+	local function TweenShadowState(spreadScale: number, opacityScale: number, yShiftScale: number, info: TweenInfo)
+		for i, layer in ipairs(ShadowLayers) do
+			local pad = layer.Pad * spreadScale
+			local radius = math.max(2, math.floor(SHELL_CORNER_RADIUS + pad + 0.5))
+			local alpha = math.clamp(layer.BaseAlpha * opacityScale, 0, 1)
+			local yOff = layer.YOffset * yShiftScale
+
+			SafeTween("ShadowFrm_" .. tostring(i), layer.Frame, info, {
+				Position = UDim2.new(0.5, 0, 0.5, yOff),
+				Size = UDim2.new(1, pad * 2, 1, pad * 2),
+				BackgroundTransparency = 1 - alpha,
+			})
+			SafeTween("ShadowCrn_" .. tostring(i), layer.Corner, info, {
+				CornerRadius = UDim.new(0, radius),
+			})
+		end
+	end
+
+	local AuraParticleLayer = Instance.new("Frame")
+	AuraParticleLayer.Name = "AuraParticleLayer"
+	AuraParticleLayer.Size = UDim2.fromScale(1, 1)
+	AuraParticleLayer.BackgroundTransparency = 1
+	AuraParticleLayer.BorderSizePixel = 0
+	AuraParticleLayer.ClipsDescendants = false
+	AuraParticleLayer.Active = false
+	AuraParticleLayer.Selectable = false
+	AuraParticleLayer.ZIndex = 1
+	AuraParticleLayer.Parent = ShellWrap
+
+	local ForegroundEmberLayer = Instance.new("Frame")
+	ForegroundEmberLayer.Name = "ForegroundEmberLayer"
+	ForegroundEmberLayer.Size = UDim2.fromScale(1, 1)
+	ForegroundEmberLayer.BackgroundTransparency = 1
+	ForegroundEmberLayer.BorderSizePixel = 0
+	ForegroundEmberLayer.ClipsDescendants = false
+	ForegroundEmberLayer.Active = false
+	ForegroundEmberLayer.Selectable = false
+	ForegroundEmberLayer.ZIndex = 3
+	ForegroundEmberLayer.Parent = ShellWrap
+
+	type AuraParticle = {
+		Image: ImageLabel,
+		Age: number,
+		Lifetime: number,
+		StartX: number,
+		StartY: number,
+		VelX: number,
+		VelY: number,
+		MirrorX: boolean,
+		WobbleFreq: number,
+		WobbleAmp: number,
+		WobblePhase: number,
+		StartSize: number,
+		EndSize: number,
+		PeakAlpha: number,
+		StartFrame: number,
+		FrameCount: number,
+		LastFrame: number,
+	}
+
+	type DotParticle = {
+		Image: ImageLabel,
+		Age: number,
+		Lifetime: number,
+		StartX: number,
+		StartY: number,
+		VelX: number,
+		VelY: number,
+		WobbleFreq: number,
+		WobbleAmp: number,
+		WobblePhase: number,
+		TwinkleFreq: number,
+		TwinklePhase: number,
+		StartSize: number,
+		EndSize: number,
+		PeakAlpha: number,
+		IsForeground: boolean,
+	}
+
+	local MAX_AURA_PARTICLES = 44
+	local ActiveAuraParticles: { AuraParticle } = {}
+	local AuraParticlePool: { ImageLabel } = {}
+	local AuraSpawnAccum = 0.0
+
+	local MAX_DOT_PARTICLES = 54
+	local ActiveDotParticles: { DotParticle } = {}
+	local DotParticlePool: { ImageLabel } = {}
+	local DotSpawnAccum = 0.0
+	local DotUsesNativeVector = false
+
+	local initialBrightCol = Color3.new(
+		Palette.Mint.R * FLAME_BRIGHTNESS,
+		Palette.Mint.G * FLAME_BRIGHTNESS,
+		Palette.Mint.B * FLAME_BRIGHTNESS
+	)
+
+	for i = 1, MAX_AURA_PARTICLES do
+		local img = Instance.new("ImageLabel")
+		img.Name = "FlipbookFlame_" .. tostring(i)
+		img.AnchorPoint = Vector2.new(0.5, 0.72)
+		img.BackgroundTransparency = 1
+		img.BorderSizePixel = 0
+		img.Image = FLAME_FLIPBOOK_ID
+		img.ImageRectSize = Vector2.new(FLIPBOOK_CELL_SIZE, FLIPBOOK_CELL_SIZE)
+		img.ImageRectOffset = Vector2.new(0, 0)
+		img.ScaleType = Enum.ScaleType.Stretch
+		img.ImageColor3 = initialBrightCol
+		img.ImageTransparency = 1
+		img.Rotation = 0
+		img.Visible = false
+		img.Active = false
+		img.Selectable = false
+		img.ZIndex = 1
+		img.Parent = AuraParticleLayer
+		table.insert(AuraParticlePool, img)
+	end
+
+	local initialDotBrightCol = Color3.new(
+		Palette.Mint.R * DOT_BRIGHTNESS,
+		Palette.Mint.G * DOT_BRIGHTNESS,
+		Palette.Mint.B * DOT_BRIGHTNESS
+	)
+
+	for i = 1, MAX_DOT_PARTICLES do
+		local dotImg = Instance.new("ImageLabel")
+		dotImg.Name = "EmberDot_" .. tostring(i)
+		dotImg.AnchorPoint = Vector2.new(0.5, 0.5)
+		dotImg.BackgroundTransparency = 1
+		dotImg.BorderSizePixel = 0
+		dotImg.Image = ""
+		dotImg.ScaleType = Enum.ScaleType.Fit
+		dotImg.ImageColor3 = initialDotBrightCol
+		dotImg.ImageTransparency = 1
+		dotImg.Rotation = 0
+		dotImg.Visible = false
+		dotImg.Active = false
+		dotImg.Selectable = false
+		dotImg.ZIndex = 3
+		dotImg.Parent = ForegroundEmberLayer
+		table.insert(DotParticlePool, dotImg)
+	end
+
+	task.spawn(function()
+		local keyedFlameContent = StripBlackBackgroundFromAsset(FLAME_FLIPBOOK_ID, true, PARTICLE_LIGHT_EMISSION)
+		if keyedFlameContent then
+			for _, img in ipairs(AuraParticlePool) do
+				(img :: any).ImageContent = keyedFlameContent
+			end
+			for _, active in ipairs(ActiveAuraParticles) do
+				(active.Image :: any).ImageContent = keyedFlameContent
+			end
+		end
+
+		local keyedDotContent = StripBlackBackgroundFromAsset(DOT_PARTICLE_ID, true, PARTICLE_LIGHT_EMISSION)
+		if not keyedDotContent then
+			keyedDotContent = CreateProceduralSoftDotContent(64, PARTICLE_LIGHT_EMISSION)
+		end
+
+		if keyedDotContent then
+			DotUsesNativeVector = false
+			for _, dotImg in ipairs(DotParticlePool) do
+				dotImg.BackgroundTransparency = 1
+				;(dotImg :: any).ImageContent = keyedDotContent
+			end
+			for _, active in ipairs(ActiveDotParticles) do
+				active.Image.BackgroundTransparency = 1
+				;(active.Image :: any).ImageContent = keyedDotContent
+			end
+		else
+			DotUsesNativeVector = true
+			for _, dotImg in ipairs(DotParticlePool) do
+				dotImg.Image = ""
+				dotImg.ImageTransparency = 1
+				dotImg.BackgroundColor3 = initialDotBrightCol
+				Round(dotImg, 99)
+			end
+			for _, active in ipairs(ActiveDotParticles) do
+				active.Image.Image = ""
+				active.Image.ImageTransparency = 1
+				Round(active.Image, 99)
+			end
+		end
+	end)
+
+	local function SampleRoundedPerimeter(w: number, h: number, radius: number): (number, number, number, number)
+		local r = math.clamp(radius, 0, math.min(w, h) * 0.5)
+		local straightW = math.max(w - 2 * r, 0)
+		local straightH = math.max(h - 2 * r, 0)
+		local arcLen = 0.5 * math.pi * r
+		local totalLen = 2 * straightW + 2 * straightH + 4 * arcLen
+
+		if totalLen <= 1e-4 then
+			return w * 0.5, h * 0.5, 0, -1
+		end
+
+		local d = math.random() * totalLen
+
+		if d < straightW then
+			return r + d, 0, 0, -1
+		end
+		d -= straightW
+
+		if d < arcLen then
+			local a = -math.pi * 0.5 + (d / arcLen) * (math.pi * 0.5)
+			local nx, ny = math.cos(a), math.sin(a)
+			return (w - r) + nx * r, r + ny * r, nx, ny
+		end
+		d -= arcLen
+
+		if d < straightH then
+			return w, r + d, 1, 0
+		end
+		d -= straightH
+
+		if d < arcLen then
+			local a = (d / arcLen) * (math.pi * 0.5)
+			local nx, ny = math.cos(a), math.sin(a)
+			return (w - r) + nx * r, (h - r) + ny * r, nx, ny
+		end
+		d -= arcLen
+
+		if d < straightW then
+			return (w - r) - d, h, 0, 1
+		end
+		d -= straightW
+
+		if d < arcLen then
+			local a = math.pi * 0.5 + (d / arcLen) * (math.pi * 0.5)
+			local nx, ny = math.cos(a), math.sin(a)
+			return r + nx * r, (h - r) + ny * r, nx, ny
+		end
+		d -= arcLen
+
+		if d < straightH then
+			return 0, (h - r) - d, -1, 0
+		end
+		d -= straightH
+
+		local t = if arcLen > 1e-4 then math.clamp(d / arcLen, 0, 1) else 0
+		local a = math.pi + t * (math.pi * 0.5)
+		local nx, ny = math.cos(a), math.sin(a)
+		return r + nx * r, r + ny * r, nx, ny
+	end
+
+	local function SpawnAuraFlame(scaleFactor: number, intensityFactor: number)
+		if #ActiveAuraParticles >= MAX_AURA_PARTICLES then
+			return
+		end
+		local img = table.remove(AuraParticlePool)
+		if not img then
+			return
+		end
+
+		local w = ShellWrap.AbsoluteSize.X
+		local h = ShellWrap.AbsoluteSize.Y
+		if w < 12 or h < 12 then
+			table.insert(AuraParticlePool, img)
+			return
+		end
+
+		local px, py, nx, ny = SampleRoundedPerimeter(w, h, SHELL_CORNER_RADIUS)
+		local isPlume = (math.random() < 0.36)
+
+		local inset = if isPlume then 5.0 else 3.5
+		local startX = px - nx * inset
+		local startY = py - ny * inset
+
+		local outSpeed = (if isPlume then (14 + math.random() * 14) else (10 + math.random() * 11)) * scaleFactor
+		local riseSpeed = (if isPlume then (24 + math.random() * 18) else (16 + math.random() * 14)) * scaleFactor
+
+		local velX = nx * outSpeed + (math.random() - 0.5) * 7 * scaleFactor
+		local velY = ny * (outSpeed * 0.55) - riseSpeed
+
+		local startSize = (if isPlume then (28 + math.random() * 14) else (18 + math.random() * 10)) * scaleFactor
+		local endSize = startSize * (if isPlume then (1.35 + math.random() * 0.30) else (1.15 + math.random() * 0.25))
+		local lifetime = if isPlume then (0.62 + math.random() * 0.30) else (0.48 + math.random() * 0.24)
+		local emissionPassThrough = 1.0 - PARTICLE_LIGHT_EMISSION * 0.24
+		local peakAlpha = (if isPlume then 0.86 else 0.72) * emissionPassThrough * intensityFactor
+
+		local startFrame = math.random(0, 6)
+		local frameCount = FLIPBOOK_TOTAL_FRAMES - startFrame
+		local mirrorX = (math.random() < 0.5)
+
+		ApplyFlipbookFrame(img, startFrame, mirrorX)
+		img.Position = UDim2.fromOffset(startX, startY)
+		img.Size = UDim2.fromOffset(startSize * 0.75, startSize * 0.75)
+		img.Rotation = 0
+		img.ImageTransparency = 1
+		img.Visible = true
+
+		table.insert(ActiveAuraParticles, {
+			Image = img,
+			Age = 0.0,
+			Lifetime = lifetime,
+			StartX = startX,
+			StartY = startY,
+			VelX = velX,
+			VelY = velY,
+			MirrorX = mirrorX,
+			WobbleFreq = 6.5 + math.random() * 6.5,
+			WobbleAmp = (if isPlume then 3.6 else 2.4) * scaleFactor,
+			WobblePhase = math.random() * math.pi * 2,
+			StartSize = startSize,
+			EndSize = endSize,
+			PeakAlpha = peakAlpha,
+			StartFrame = startFrame,
+			FrameCount = frameCount,
+			LastFrame = startFrame,
+		})
+	end
+
+	local function SpawnDotParticle(scaleFactor: number, intensityFactor: number)
+		if #ActiveDotParticles >= MAX_DOT_PARTICLES then
+			return
+		end
+		local img = table.remove(DotParticlePool)
+		if not img then
+			return
+		end
+
+		local w = ShellWrap.AbsoluteSize.X
+		local h = ShellWrap.AbsoluteSize.Y
+		if w < 12 or h < 12 then
+			table.insert(DotParticlePool, img)
+			return
+		end
+
+		local px, py, nx, ny = SampleRoundedPerimeter(w, h, SHELL_CORNER_RADIUS)
+		local isForeground = (math.random() < 0.58)
+		local edgeOffset = if isForeground then (math.random() * 3.0 - 1.5) else (2.0 + math.random() * 5.0)
+		local startX = px + nx * edgeOffset
+		local startY = py + ny * edgeOffset
+
+		local outSpeed = (if isForeground then (12 + math.random() * 16) else (16 + math.random() * 18)) * scaleFactor
+		local riseSpeed = (if isForeground then (28 + math.random() * 24) else (20 + math.random() * 18)) * scaleFactor
+
+		local velX = nx * outSpeed + (math.random() - 0.5) * 14 * scaleFactor
+		local velY = ny * (outSpeed * 0.45) - riseSpeed
+
+		local baseSize = (if isForeground then (3.5 + math.random() * 4.5) else (6.0 + math.random() * 6.5)) * scaleFactor
+		local startSize = if DotUsesNativeVector then (baseSize * 0.65) else baseSize
+		local endSize = startSize * (0.20 + math.random() * 0.25)
+		local lifetime = if isForeground then (0.55 + math.random() * 0.45) else (0.70 + math.random() * 0.50)
+		local emissionPassThrough = 1.0 - PARTICLE_LIGHT_EMISSION * 0.22
+		local peakAlpha = (if isForeground then 0.94 else 0.76) * emissionPassThrough * intensityFactor
+
+		img.Parent = if isForeground then ForegroundEmberLayer else AuraParticleLayer
+		img.ZIndex = if isForeground then 3 else 1
+		img.Position = UDim2.fromOffset(startX, startY)
+		img.Size = UDim2.fromOffset(startSize, startSize)
+		img.Rotation = 0
+		img.ImageTransparency = 1
+		img.BackgroundTransparency = 1
+		img.Visible = true
+
+		table.insert(ActiveDotParticles, {
+			Image = img,
+			Age = 0.0,
+			Lifetime = lifetime,
+			StartX = startX,
+			StartY = startY,
+			VelX = velX,
+			VelY = velY,
+			WobbleFreq = 7.0 + math.random() * 8.0,
+			WobbleAmp = (if isForeground then 4.5 else 3.2) * scaleFactor,
+			WobblePhase = math.random() * math.pi * 2,
+			TwinkleFreq = 16.0 + math.random() * 14.0,
+			TwinklePhase = math.random() * math.pi * 2,
+			StartSize = startSize,
+			EndSize = endSize,
+			PeakAlpha = peakAlpha,
+			IsForeground = isForeground,
+		})
+	end
+
+	local Shell = Instance.new("Frame")
+	Shell.Name = "PocketShell"
+	Shell.Position = UDim2.fromScale(0, 0)
+	Shell.Size = UDim2.fromScale(1, 1)
+	Shell.BackgroundColor3 = Palette.Shell
+	Shell.BorderSizePixel = 0
+	Shell.ClipsDescendants = true
+	Shell.Active = true
+	Shell.ZIndex = 2
+	Shell.Parent = ShellWrap
+	Round(Shell, SHELL_CORNER_RADIUS)
+
+	local ShellStroke = Stroke(Shell, Color3.fromRGB(255, 255, 255), 1.6)
+	local ShellStrokeGrad = Instance.new("UIGradient")
+	ShellStrokeGrad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0.0, Palette.Mint),
+		ColorSequenceKeypoint.new(0.5, Palette.Border),
+		ColorSequenceKeypoint.new(1.0, Palette.Mint),
+	})
+	ShellStrokeGrad.Rotation = 35
+	ShellStrokeGrad.Parent = ShellStroke
+
+	local HalftoneLayer = Instance.new("Frame")
+	HalftoneLayer.Name = "HalftoneBackdrop"
+	HalftoneLayer.Size = UDim2.fromScale(1, 1)
+	HalftoneLayer.BackgroundTransparency = 1
+	HalftoneLayer.BorderSizePixel = 0
+	HalftoneLayer.ClipsDescendants = true
+	HalftoneLayer.Active = false
+	HalftoneLayer.ZIndex = 0
+	HalftoneLayer.Parent = Shell
+
+	local HalftoneDots: { Frame } = {}
+	do
+		local spacingX = 13
+		local spacingY = 12
+		local cols = math.ceil(FULL_W / spacingX)
+		local rows = math.ceil(FULL_H / spacingY)
+		local initialDotColor = Palette.Mint:Lerp(Palette.Ink, 0.45)
+
+		for r = 0, rows do
+			local y = 6 + r * spacingY
+			local rowShift = (r % 2 == 1) and (spacingX * 0.5) or 0
+			local ny = math.clamp(y / FULL_H, 0, 1)
+
+			for c = 0, cols do
+				local x = 6 + c * spacingX + rowShift
+				if x > 2 and x < (FULL_W - 2) then
+					local nx = math.clamp(x / FULL_W, 0, 1)
+					local gradRaw = math.clamp((1.0 - ny) * 0.80 + nx * 0.26 - 0.05, 0, 1)
+					local gradEase = gradRaw * gradRaw * (3 - 2 * gradRaw)
+
+					if gradEase >= 0.06 then
+						local dotSize = 1.5 + gradEase * 2.3
+						local dotTrans = 0.975 - gradEase * 0.095
+
+						local dot = Instance.new("Frame")
+						dot.AnchorPoint = Vector2.new(0.5, 0.5)
+						dot.Position = UDim2.fromOffset(x, y)
+						dot.Size = UDim2.fromOffset(dotSize, dotSize)
+						dot.BackgroundColor3 = initialDotColor
+						dot.BackgroundTransparency = dotTrans
+						dot.BorderSizePixel = 0
+						dot.Active = false
+						dot.Selectable = false
+						dot.Parent = HalftoneLayer
+						Round(dot, 99)
+
+						table.insert(HalftoneDots, dot)
+					end
+				end
+			end
+		end
+	end
+
+	local TopAura = Instance.new("Frame")
+	TopAura.Name = "TopAura"
+	TopAura.Size = UDim2.new(1, 0, 0, 88)
+	TopAura.BackgroundColor3 = Palette.Mint
+	TopAura.BackgroundTransparency = 0.91
+	TopAura.BorderSizePixel = 0
+	TopAura.ZIndex = 1
+	TopAura.Parent = Shell
+
+	local TopAuraGrad = Instance.new("UIGradient")
+	TopAuraGrad.Rotation = 90
+	TopAuraGrad.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0.0, 0.0),
+		NumberSequenceKeypoint.new(1.0, 1.0),
+	})
+	TopAuraGrad.Parent = TopAura
+
+	local CornerBracketBars: { Frame } = {}
+	local function AddVectorCornerBracket(xScale: number, yScale: number, xOff: number, yOff: number)
+		local holder = Instance.new("Frame")
+		holder.AnchorPoint = Vector2.new(xScale, yScale)
+		holder.Position = UDim2.new(xScale, xOff, yScale, yOff)
+		holder.Size = UDim2.fromOffset(8, 8)
+		holder.BackgroundTransparency = 1
+		holder.BorderSizePixel = 0
+		holder.Active = false
+		holder.Selectable = false
+		holder.ZIndex = 2
+		holder.Parent = Shell
+
+		local horiz = Instance.new("Frame")
+		horiz.AnchorPoint = Vector2.new(xScale, yScale)
+		horiz.Position = UDim2.fromScale(xScale, yScale)
+		horiz.Size = UDim2.fromOffset(7, 1)
+		horiz.BackgroundColor3 = Palette.Border
+		horiz.BackgroundTransparency = 0.35
+		horiz.BorderSizePixel = 0
+		horiz.Parent = holder
+
+		local vert = Instance.new("Frame")
+		vert.AnchorPoint = Vector2.new(xScale, yScale)
+		vert.Position = UDim2.fromScale(xScale, yScale)
+		vert.Size = UDim2.fromOffset(1, 7)
+		vert.BackgroundColor3 = Palette.Border
+		vert.BackgroundTransparency = 0.35
+		vert.BorderSizePixel = 0
+		vert.Parent = holder
+
+		table.insert(CornerBracketBars, horiz)
+		table.insert(CornerBracketBars, vert)
+	end
+	AddVectorCornerBracket(0, 0, 6, 6)
+	AddVectorCornerBracket(1, 0, -6, 6)
+	AddVectorCornerBracket(0, 1, 6, -6)
+	AddVectorCornerBracket(1, 1, -6, -6)
+
+	local Header = Instance.new("Frame")
+	Header.Name = "Header"
+	Header.Size = UDim2.new(1, 0, 0, 34)
+	Header.BackgroundTransparency = 1
+	Header.ZIndex = 3
+	Header.Parent = Shell
+
+	local isInitiallyActive = (Config.SlowdownEnabled or Config.MagnetEnabled)
+
+	local StatusDot = Instance.new("Frame")
+	StatusDot.AnchorPoint = Vector2.new(0, 0.5)
+	StatusDot.Position = UDim2.new(0, 13, 0.5, 0)
+	StatusDot.Size = UDim2.fromOffset(9, 9)
+	StatusDot.BackgroundColor3 = isInitiallyActive and Palette.Mint or Color3.fromRGB(100, 102, 116)
+	StatusDot.BorderSizePixel = 0
+	StatusDot.Parent = Header
+	Round(StatusDot, 99)
+
+	local StatusRing = Stroke(StatusDot, Palette.Mint, isInitiallyActive and 2.0 or 0)
+	StatusRing.Transparency = 0.45
+
+	local Title = Instance.new("TextLabel")
+	Title.Position = UDim2.fromOffset(27, 0)
+	Title.Size = UDim2.new(1, -104, 1, 0)
+	Title.BackgroundTransparency = 1
+	Title.Font = Enum.Font.GothamBold
+	Title.TextSize = 13
+	Title.TextXAlignment = Enum.TextXAlignment.Left
+	Title.TextColor3 = Palette.Ink
+	Title.Text = isInitiallyActive and "vienxor [ON]" or "vienxor"
+	Title.Parent = Header
+
+	local Badge = Instance.new("TextLabel")
+	Badge.AnchorPoint = Vector2.new(1, 0.5)
+	Badge.Position = UDim2.new(1, -36, 0.5, 0)
+	Badge.Size = UDim2.fromOffset(44, 16)
+	Badge.BackgroundColor3 = Palette.Card
+	Badge.BorderSizePixel = 0
+	Badge.Font = Enum.Font.Code
+	Badge.TextSize = 9
+	Badge.TextColor3 = Palette.Muted
+	Badge.Text = "v21.2"
+	Badge.Parent = Header
+	Round(Badge, 6)
+
+	local MinBtn = Instance.new("TextButton")
+	MinBtn.AnchorPoint = Vector2.new(1, 0.5)
+	MinBtn.Position = UDim2.new(1, -10, 0.5, 0)
+	MinBtn.Size = UDim2.fromOffset(22, 22)
+	MinBtn.BackgroundColor3 = Palette.Card
+	MinBtn.BorderSizePixel = 0
+	MinBtn.Text = ""
+	MinBtn.AutoButtonColor = false
+	MinBtn.Selectable = true
+	MinBtn.Parent = Header
+	Round(MinBtn, 7)
+
+	local MinIcon = Instance.new("ImageLabel")
+	MinIcon.AnchorPoint = Vector2.new(0.5, 0.5)
+	MinIcon.Position = UDim2.fromScale(0.5, 0.5)
+	MinIcon.Size = UDim2.fromOffset(13, 13)
+	MinIcon.BackgroundTransparency = 1
+	MinIcon.Image = Icons.Minus
+	MinIcon.ImageColor3 = Palette.Ink
+	MinIcon.ScaleType = Enum.ScaleType.Fit
+	MinIcon.Parent = MinBtn
+
+	local minimized = false
+	local minimizedIdleTime = 0.0
+	local isMinimizedGhost = false
+	local isPointerOverShell = false
+
+	local function ApplyMinimizedGhostState(ghosted: boolean, immediate: boolean?)
+		isMinimizedGhost = ghosted
+		local info = if immediate then TweenInfo.new(0.01) else (if ghosted then GhostSleepInfo else GhostWakeInfo)
+		local moveInfo = if immediate then TweenInfo.new(0.01) else (if ghosted then GhostSleepInfo else SpringInfo)
+		local targetSize = ghosted and GHOST_MINI_SIZE or MINI_SIZE
+		local targetShellTrans = ghosted and 0.62 or 0.0
+		local targetShellCol = ghosted and Palette.ShellGhost or Palette.Shell
+		local targetStrokeTrans = ghosted and 0.78 or 0.0
+
+		local targetTitleTrans = ghosted and 0.48 or 0.0
+		local targetBtnBgTrans = ghosted and 0.78 or 0.0
+		local targetBtnIconTrans = ghosted and 0.45 or 0.0
+		local targetDotTrans = ghosted and 0.50 or 0.0
+		local targetRingTrans = ghosted and 0.84 or 0.45
+		local targetAuraTrans = ghosted and 0.98 or 0.91
+		local targetBracketTrans = ghosted and 0.85 or 0.35
+
+		SafeTween("ShellSize", ShellWrap, moveInfo, { Size = targetSize })
+		SafeTween("ShellBg", Shell, info, {
+			BackgroundTransparency = targetShellTrans,
+			BackgroundColor3 = targetShellCol,
+		})
+		SafeTween("ShellStrokeGhost", ShellStroke, info, { Transparency = targetStrokeTrans })
+
+		if ghosted then
+			TweenShadowState(0.42, 0.25, 0.35, moveInfo)
+		else
+			TweenShadowState(0.62, 0.85, 0.65, moveInfo)
+		end
+
+		SafeTween("TitleGhost", Title, info, { TextTransparency = targetTitleTrans })
+		SafeTween("MinBtnGhost", MinBtn, info, { BackgroundTransparency = targetBtnBgTrans })
+		SafeTween("MinIconGhost", MinIcon, info, { ImageTransparency = targetBtnIconTrans })
+		SafeTween("StatusDotGhost", StatusDot, info, { BackgroundTransparency = targetDotTrans })
+		SafeTween("StatusRingGhost", StatusRing, info, { Transparency = targetRingTrans })
+		SafeTween("TopAuraGhost", TopAura, info, { BackgroundTransparency = targetAuraTrans })
+
+		for i, bar in ipairs(CornerBracketBars) do
+			SafeTween("BracketGhost_" .. tostring(i), bar, info, { BackgroundTransparency = targetBracketTrans })
+		end
+	end
+
+	local function WakeMinimizedHUD()
+		minimizedIdleTime = 0.0
+		if minimized and isMinimizedGhost then
+			ApplyMinimizedGhostState(false, false)
+		end
+	end
+
+	TrackConnection(Shell.MouseEnter:Connect(function()
+		isPointerOverShell = true
+		WakeMinimizedHUD()
+	end))
+	TrackConnection(Shell.MouseLeave:Connect(function()
+		isPointerOverShell = false
+	end))
+	TrackConnection(Shell.InputBegan:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.Touch then
+			ActiveUITouches[input] = true
+		end
+		WakeMinimizedHUD()
+	end))
+	TrackConnection(MinBtn.MouseEnter:Connect(WakeMinimizedHUD))
+	TrackConnection(MinBtn.InputBegan:Connect(WakeMinimizedHUD))
+
+	local TelemetryBar = Instance.new("Frame")
+	TelemetryBar.Name = "TelemetryBar"
+	TelemetryBar.Position = UDim2.fromOffset(10, 35)
+	TelemetryBar.Size = UDim2.new(1, -20, 0, 20)
+	TelemetryBar.BackgroundColor3 = Palette.Deep
+	TelemetryBar.BorderSizePixel = 0
+	TelemetryBar.ZIndex = 3
+	TelemetryBar.Parent = Shell
+	Round(TelemetryBar, 6)
+	local TelemetryStroke = Stroke(TelemetryBar, Color3.fromRGB(36, 38, 48), 1)
+
+	local TelemetryIcon = Instance.new("ImageLabel")
+	TelemetryIcon.AnchorPoint = Vector2.new(0, 0.5)
+	TelemetryIcon.Position = UDim2.new(0, 7, 0.5, 0)
+	TelemetryIcon.Size = UDim2.fromOffset(11, 11)
+	TelemetryIcon.BackgroundTransparency = 1
+	TelemetryIcon.Image = Icons.Scan
+	TelemetryIcon.ImageColor3 = Palette.Muted
+	TelemetryIcon.ScaleType = Enum.ScaleType.Fit
+	TelemetryIcon.Parent = TelemetryBar
+
+	local TelemetryLeft = Instance.new("TextLabel")
+	TelemetryLeft.Position = UDim2.fromOffset(22, 0)
+	TelemetryLeft.Size = UDim2.new(0.62, 0, 1, 0)
+	TelemetryLeft.BackgroundTransparency = 1
+	TelemetryLeft.Font = Enum.Font.Code
+	TelemetryLeft.TextSize = 10
+	TelemetryLeft.TextXAlignment = Enum.TextXAlignment.Left
+	TelemetryLeft.TextColor3 = Palette.Muted
+	TelemetryLeft.Text = "SCAN · 60fps"
+	TelemetryLeft.Parent = TelemetryBar
+
+	local EqualizerWrap = Instance.new("Frame")
+	EqualizerWrap.AnchorPoint = Vector2.new(1, 0.5)
+	EqualizerWrap.Position = UDim2.new(1, -7, 0.5, 0)
+	EqualizerWrap.Size = UDim2.fromOffset(38, 12)
+	EqualizerWrap.BackgroundTransparency = 1
+	EqualizerWrap.Parent = TelemetryBar
+
+	local EqualizerBars: { Frame } = {}
+	for i = 1, 8 do
+		local bar = Instance.new("Frame")
+		bar.AnchorPoint = Vector2.new(0, 1)
+		bar.Position = UDim2.new(0, (i - 1) * 5, 1, 0)
+		bar.Size = UDim2.fromOffset(3, 2)
+		bar.BackgroundColor3 = Palette.Mint
+		bar.BorderSizePixel = 0
+		bar.Parent = EqualizerWrap
+		Round(bar, 2)
+		table.insert(EqualizerBars, bar)
+	end
+
+	SetHeaderLiveState = function(active: boolean)
+		local dotCol = active and Palette.Mint or Color3.fromRGB(100, 102, 116)
+		SafeTween("StatusDot", StatusDot, SpringInfo, {
+			BackgroundColor3 = dotCol,
+			Size = active and UDim2.fromOffset(10, 10) or UDim2.fromOffset(8, 8),
+		})
+		SafeTween("StatusRing", StatusRing, SmoothInfo, {
+			Thickness = active and 2.5 or 0,
+		})
+		SafeTween("TelemStroke", TelemetryStroke, SmoothInfo, {
+			Color = active and Palette.Mint:Lerp(Palette.Deep, 0.65) or Color3.fromRGB(36, 38, 48),
+		})
+		ScrambleText(Title, active and "vienxor [ON]" or "vienxor", 0.25)
+	end
+
+	local dragInput: InputObject? = nil
+	local dragStart = Vector2.zero
+	local startPos = ShellWrap.Position
+
+	TrackConnection(Header.InputBegan:Connect(function(input: InputObject)
+		WakeMinimizedHUD()
+		if dragInput == nil and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+			if input.UserInputType == Enum.UserInputType.Touch then
+				ActiveUITouches[input] = true
+			end
+			dragInput = input
+			dragStart = Vector2.new(input.Position.X, input.Position.Y)
+			startPos = ShellWrap.Position
+		end
+	end))
+
+	TrackConnection(UserInputService.InputChanged:Connect(function(input: InputObject)
+		if dragInput ~= nil and (input == dragInput or (dragInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement)) then
+			WakeMinimizedHUD()
+			local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+			ShellWrap.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + delta.X,
+				startPos.Y.Scale,
+				startPos.Y.Offset + delta.Y
+			)
+		end
+	end))
+
+	TrackConnection(UserInputService.InputEnded:Connect(function(input: InputObject)
+		if input == dragInput then
+			dragInput = nil
+		end
+	end))
+
+	local TabWrap = Instance.new("Frame")
+	TabWrap.Position = UDim2.fromOffset(10, 60)
+	TabWrap.Size = UDim2.new(1, -20, 0, 28)
+	TabWrap.BackgroundColor3 = Palette.Deep
+	TabWrap.BorderSizePixel = 0
+	TabWrap.ZIndex = 3
+	TabWrap.Parent = Shell
+	Round(TabWrap, 9)
+
+	local TabPill = Instance.new("Frame")
+	TabPill.Position = UDim2.fromOffset(3, 3)
+	TabPill.Size = UDim2.new(0.25, -4, 1, -6)
+	TabPill.BackgroundColor3 = Palette.Mint
+	TabPill.BorderSizePixel = 0
+	TabPill.ZIndex = 1
+	TabPill.Parent = TabWrap
+	Round(TabPill, 7)
+
+	local TabPillScale = Instance.new("UIScale")
+	TabPillScale.Scale = 1
+	TabPillScale.Parent = TabPill
+
+	local TabBtnRow = Instance.new("Frame")
+	TabBtnRow.Size = UDim2.fromScale(1, 1)
+	TabBtnRow.BackgroundTransparency = 1
+	TabBtnRow.ZIndex = 2
+	TabBtnRow.Parent = TabWrap
+
+	local TabLayout = Instance.new("UIListLayout")
+	TabLayout.FillDirection = Enum.FillDirection.Horizontal
+	TabLayout.Parent = TabBtnRow
+
+	local Body = Instance.new("Frame")
+	Body.Position = UDim2.fromOffset(0, 94)
+	Body.Size = UDim2.new(1, 0, 1, -94)
+	Body.BackgroundTransparency = 1
+	Body.ZIndex = 3
+	Body.Parent = Shell
+
+	-- ═════════════════════════════════════════════════════════════════════════
+	-- TACTICAL RETICLE & SPLIT-SHUTTER CYBERDECK BOOT SEQUENCE
+	-- ═════════════════════════════════════════════════════════════════════════
+	local SplashOverlay = Instance.new("TextButton")
+	SplashOverlay.Name = "CyberBootSplash"
+	SplashOverlay.Size = UDim2.fromScale(1, 1)
+	SplashOverlay.BackgroundTransparency = 1
+	SplashOverlay.BorderSizePixel = 0
+	SplashOverlay.ClipsDescendants = true
+	SplashOverlay.Text = ""
+	SplashOverlay.AutoButtonColor = false
+	SplashOverlay.ZIndex = 25
+	SplashOverlay.Visible = false
+	SplashOverlay.Parent = Shell
+	Round(SplashOverlay, SHELL_CORNER_RADIUS)
+
+	local TopShutter = Instance.new("Frame")
+	TopShutter.Name = "TopShutter"
+	TopShutter.Position = UDim2.fromScale(0, 0)
+	TopShutter.Size = UDim2.new(1, 0, 0.5, 2)
+	TopShutter.BackgroundColor3 = Palette.Deep
+	TopShutter.BorderSizePixel = 0
+	TopShutter.ZIndex = 26
+	TopShutter.Parent = SplashOverlay
+
+	local TopShutterAura = Instance.new("Frame")
+	TopShutterAura.Size = UDim2.new(1, 0, 0, 92)
+	TopShutterAura.BackgroundColor3 = Palette.Mint
+	TopShutterAura.BackgroundTransparency = 0.89
+	TopShutterAura.BorderSizePixel = 0
+	TopShutterAura.ZIndex = 26
+	TopShutterAura.Parent = TopShutter
+
+	local TopShutterAuraGrad = Instance.new("UIGradient")
+	TopShutterAuraGrad.Rotation = 90
+	TopShutterAuraGrad.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0.0, 0.0),
+		NumberSequenceKeypoint.new(1.0, 1.0),
+	})
+	TopShutterAuraGrad.Parent = TopShutterAura
+
+	local TopShutterSeam = Instance.new("Frame")
+	TopShutterSeam.AnchorPoint = Vector2.new(0, 1)
+	TopShutterSeam.Position = UDim2.fromScale(0, 1)
+	TopShutterSeam.Size = UDim2.new(1, 0, 0, 1)
+	TopShutterSeam.BackgroundColor3 = Palette.Mint
+	TopShutterSeam.BackgroundTransparency = 0.45
+	TopShutterSeam.BorderSizePixel = 0
+	TopShutterSeam.ZIndex = 27
+	TopShutterSeam.Parent = TopShutter
+
+	local BottomShutter = Instance.new("Frame")
+	BottomShutter.Name = "BottomShutter"
+	BottomShutter.Position = UDim2.new(0, 0, 0.5, -2)
+	BottomShutter.Size = UDim2.new(1, 0, 0.5, 2)
+	BottomShutter.BackgroundColor3 = Palette.Deep
+	BottomShutter.BorderSizePixel = 0
+	BottomShutter.ZIndex = 26
+	BottomShutter.Parent = SplashOverlay
+
+	local BottomShutterAura = Instance.new("Frame")
+	BottomShutterAura.AnchorPoint = Vector2.new(0, 1)
+	BottomShutterAura.Position = UDim2.fromScale(0, 1)
+	BottomShutterAura.Size = UDim2.new(1, 0, 0, 76)
+	BottomShutterAura.BackgroundColor3 = Palette.Mint
+	BottomShutterAura.BackgroundTransparency = 0.92
+	BottomShutterAura.BorderSizePixel = 0
+	BottomShutterAura.ZIndex = 26
+	BottomShutterAura.Parent = BottomShutter
+
+	local BottomShutterAuraGrad = Instance.new("UIGradient")
+	BottomShutterAuraGrad.Rotation = -90
+	BottomShutterAuraGrad.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0.0, 0.0),
+		NumberSequenceKeypoint.new(1.0, 1.0),
+	})
+	BottomShutterAuraGrad.Parent = BottomShutterAura
+
+	local BottomShutterSeam = Instance.new("Frame")
+	BottomShutterSeam.Position = UDim2.fromOffset(0, 0)
+	BottomShutterSeam.Size = UDim2.new(1, 0, 0, 1)
+	BottomShutterSeam.BackgroundColor3 = Palette.Mint
+	BottomShutterSeam.BackgroundTransparency = 0.45
+	BottomShutterSeam.BorderSizePixel = 0
+	BottomShutterSeam.ZIndex = 27
+	BottomShutterSeam.Parent = BottomShutter
+
+	local SplashStage = Instance.new("Frame")
+	SplashStage.Name = "SplashStage"
+	SplashStage.Size = UDim2.fromScale(1, 1)
+	SplashStage.BackgroundTransparency = 1
+	SplashStage.ZIndex = 28
+	SplashStage.Parent = SplashOverlay
+
+	-- Concentric Tactical Reticle Chamber
+	local ReticleChamber = Instance.new("Frame")
+	ReticleChamber.AnchorPoint = Vector2.new(0.5, 0)
+	ReticleChamber.Position = UDim2.new(0.5, 0, 0, 22)
+	ReticleChamber.Size = UDim2.fromOffset(122, 122)
+	ReticleChamber.BackgroundTransparency = 1
+	ReticleChamber.ZIndex = 28
+	ReticleChamber.Parent = SplashStage
+
+	local RadarPulseRing = Instance.new("Frame")
+	RadarPulseRing.AnchorPoint = Vector2.new(0.5, 0.5)
+	RadarPulseRing.Position = UDim2.fromScale(0.5, 0.5)
+	RadarPulseRing.Size = UDim2.fromOffset(38, 38)
+	RadarPulseRing.BackgroundTransparency = 1
+	RadarPulseRing.BorderSizePixel = 0
+	RadarPulseRing.ZIndex = 28
+	RadarPulseRing.Parent = ReticleChamber
+	Round(RadarPulseRing, 99)
+	local RadarPulseStroke = Stroke(RadarPulseRing, Palette.Mint, 1.4)
+	RadarPulseStroke.Transparency = 0.2
+
+	local OuterReticleRing = Instance.new("Frame")
+	OuterReticleRing.AnchorPoint = Vector2.new(0.5, 0.5)
+	OuterReticleRing.Position = UDim2.fromScale(0.5, 0.5)
+	OuterReticleRing.Size = UDim2.fromOffset(110, 110)
+	OuterReticleRing.BackgroundColor3 = Palette.Card
+	OuterReticleRing.BackgroundTransparency = 0.72
+	OuterReticleRing.BorderSizePixel = 0
+	OuterReticleRing.ZIndex = 28
+	OuterReticleRing.Parent = ReticleChamber
+	Round(OuterReticleRing, 99)
+
+	local OuterReticleStroke = Stroke(OuterReticleRing, Color3.fromRGB(255, 255, 255), 1.6)
+	local OuterReticleGrad = Instance.new("UIGradient")
+	OuterReticleGrad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0.0, Palette.Mint),
+		ColorSequenceKeypoint.new(0.45, Palette.Border),
+		ColorSequenceKeypoint.new(0.75, Palette.Mint),
+		ColorSequenceKeypoint.new(1.0, Palette.Deep),
+	})
+	OuterReticleGrad.Parent = OuterReticleStroke
+
+	local InnerReticleRing = Instance.new("Frame")
+	InnerReticleRing.AnchorPoint = Vector2.new(0.5, 0.5)
+	InnerReticleRing.Position = UDim2.fromScale(0.5, 0.5)
+	InnerReticleRing.Size = UDim2.fromOffset(80, 80)
+	InnerReticleRing.BackgroundTransparency = 1
+	InnerReticleRing.BorderSizePixel = 0
+	InnerReticleRing.ZIndex = 29
+	InnerReticleRing.Parent = ReticleChamber
+	Round(InnerReticleRing, 99)
+	local InnerReticleStroke = Stroke(InnerReticleRing, Palette.Mint, 1.0)
+	InnerReticleStroke.Transparency = 0.48
+
+	-- 4 Cardinal Precision Ticks on Outer Ring
+	local TickDefs = {
+		{ Pos = UDim2.new(0.5, 0, 0, 2), Size = UDim2.fromOffset(2, 7) },
+		{ Pos = UDim2.new(0.5, 0, 1, -2), Size = UDim2.fromOffset(2, 7) },
+		{ Pos = UDim2.new(0, 2, 0.5, 0), Size = UDim2.fromOffset(7, 2) },
+		{ Pos = UDim2.new(1, -2, 0.5, 0), Size = UDim2.fromOffset(7, 2) },
+	}
+	for _, tDef in ipairs(TickDefs) do
+		local tickMark = Instance.new("Frame")
+		tickMark.AnchorPoint = Vector2.new(0.5, 0.5)
+		tickMark.Position = tDef.Pos
+		tickMark.Size = tDef.Size
+		tickMark.BackgroundColor3 = Palette.Mint
+		tickMark.BackgroundTransparency = 0.15
+		tickMark.BorderSizePixel = 0
+		tickMark.ZIndex = 30
+		tickMark.Parent = OuterReticleRing
+		Round(tickMark, 2)
+	end
+
+	-- Sweeping Laser Scanline
+	local LaserScanLine = Instance.new("Frame")
+	LaserScanLine.AnchorPoint = Vector2.new(0.5, 0.5)
+	LaserScanLine.Position = UDim2.new(0.5, 0, 0.5, 0)
+	LaserScanLine.Size = UDim2.fromOffset(102, 2)
+	LaserScanLine.BackgroundColor3 = Palette.Mint
+	LaserScanLine.BackgroundTransparency = 0.25
+	LaserScanLine.BorderSizePixel = 0
+	LaserScanLine.ZIndex = 30
+	LaserScanLine.Parent = ReticleChamber
+
+	local LaserGrad = Instance.new("UIGradient")
+	LaserGrad.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0.0, 1.0),
+		NumberSequenceKeypoint.new(0.25, 0.1),
+		NumberSequenceKeypoint.new(0.5, 0.0),
+		NumberSequenceKeypoint.new(0.75, 0.1),
+		NumberSequenceKeypoint.new(1.0, 1.0),
+	})
+	LaserGrad.Parent = LaserScanLine
+
+	-- Central Core Hub & Rotating Crosshair
+	local CoreHub = Instance.new("Frame")
+	CoreHub.AnchorPoint = Vector2.new(0.5, 0.5)
+	CoreHub.Position = UDim2.fromScale(0.5, 0.5)
+	CoreHub.Size = UDim2.fromOffset(44, 44)
+	CoreHub.BackgroundColor3 = Palette.Card
+	CoreHub.BorderSizePixel = 0
+	CoreHub.ZIndex = 31
+	CoreHub.Parent = ReticleChamber
+	Round(CoreHub, 12)
+	local CoreHubStroke = Stroke(CoreHub, Palette.Mint, 1.5)
+
+	local CoreHubScale = Instance.new("UIScale")
+	CoreHubScale.Scale = 1.0
+	CoreHubScale.Parent = CoreHub
+
+	local CoreCrosshair = Instance.new("ImageLabel")
+	CoreCrosshair.AnchorPoint = Vector2.new(0.5, 0.5)
+	CoreCrosshair.Position = UDim2.fromScale(0.5, 0.5)
+	CoreCrosshair.Size = UDim2.fromOffset(22, 22)
+	CoreCrosshair.BackgroundTransparency = 1
+	CoreCrosshair.Image = Icons.Crosshair
+	CoreCrosshair.ImageColor3 = Palette.Mint
+	CoreCrosshair.ScaleType = Enum.ScaleType.Fit
+	CoreCrosshair.ZIndex = 32
+	CoreCrosshair.Parent = CoreHub
+
+	-- Brand Lockup with Flanking Equalizer Bars
+	local BrandRow = Instance.new("Frame")
+	BrandRow.Position = UDim2.fromOffset(16, 152)
+	BrandRow.Size = UDim2.new(1, -32, 0, 22)
+	BrandRow.BackgroundTransparency = 1
+	BrandRow.ZIndex = 29
+	BrandRow.Parent = SplashStage
+
+	local SplashBrandTitle = Instance.new("TextLabel")
+	SplashBrandTitle.AnchorPoint = Vector2.new(0.5, 0.5)
+	SplashBrandTitle.Position = UDim2.fromScale(0.5, 0.5)
+	SplashBrandTitle.Size = UDim2.fromOffset(128, 22)
+	SplashBrandTitle.BackgroundTransparency = 1
+	SplashBrandTitle.Font = Enum.Font.GothamBold
+	SplashBrandTitle.TextSize = 16
+	SplashBrandTitle.TextColor3 = Palette.Ink
+	SplashBrandTitle.Text = "VIENXOR"
+	SplashBrandTitle.ZIndex = 30
+	SplashBrandTitle.Parent = BrandRow
+
+	local SplashEqBars: { Frame } = {}
+	for side = 1, 2 do
+		for b = 1, 4 do
+			local eqBar = Instance.new("Frame")
+			eqBar.AnchorPoint = Vector2.new(0.5, 0.5)
+			local xPos = if side == 1 then (14 + (b - 1) * 7) else (FULL_W - 32 - 14 - (b - 1) * 7)
+			eqBar.Position = UDim2.new(0, xPos, 0.5, 0)
+			eqBar.Size = UDim2.fromOffset(3, 4)
+			eqBar.BackgroundColor3 = Palette.Mint
+			eqBar.BackgroundTransparency = 0.2
+			eqBar.BorderSizePixel = 0
+			eqBar.ZIndex = 30
+			eqBar.Parent = BrandRow
+			Round(eqBar, 2)
+			table.insert(SplashEqBars, eqBar)
+		end
+	end
+
+	local SplashSubPill = Instance.new("Frame")
+	SplashSubPill.AnchorPoint = Vector2.new(0.5, 0)
+	SplashSubPill.Position = UDim2.new(0.5, 0, 0, 178)
+	SplashSubPill.Size = UDim2.fromOffset(194, 18)
+	SplashSubPill.BackgroundColor3 = Palette.Card
+	SplashSubPill.BorderSizePixel = 0
+	SplashSubPill.ZIndex = 29
+	SplashSubPill.Parent = SplashStage
+	Round(SplashSubPill, 99)
+	Stroke(SplashSubPill, Palette.Border, 1)
+
+	local SplashSubText = Instance.new("TextLabel")
+	SplashSubText.Size = UDim2.fromScale(1, 1)
+	SplashSubText.BackgroundTransparency = 1
+	SplashSubText.Font = Enum.Font.Code
+	SplashSubText.TextSize = 9
+	SplashSubText.TextColor3 = Palette.Mint
+	SplashSubText.Text = "SYS v21.2 // NEURAL MAGNET"
+	SplashSubText.ZIndex = 30
+	SplashSubText.Parent = SplashSubPill
+
+	-- Segmented Cyber-Cell Progress Gauge
+	local SplashStatus = Instance.new("TextLabel")
+	SplashStatus.Position = UDim2.fromOffset(16, 207)
+	SplashStatus.Size = UDim2.new(1, -96, 0, 14)
+	SplashStatus.BackgroundTransparency = 1
+	SplashStatus.Font = Enum.Font.Code
+	SplashStatus.TextSize = 9
+	SplashStatus.TextXAlignment = Enum.TextXAlignment.Left
+	SplashStatus.TextColor3 = Palette.Muted
+	SplashStatus.Text = "BOOTING KERNEL..."
+	SplashStatus.ZIndex = 29
+	SplashStatus.Parent = SplashStage
+
+	local SplashPct = Instance.new("TextLabel")
+	SplashPct.AnchorPoint = Vector2.new(1, 0)
+	SplashPct.Position = UDim2.new(1, -16, 0, 207)
+	SplashPct.Size = UDim2.fromOffset(82, 14)
+	SplashPct.BackgroundTransparency = 1
+	SplashPct.Font = Enum.Font.Code
+	SplashPct.TextSize = 9
+	SplashPct.TextXAlignment = Enum.TextXAlignment.Right
+	SplashPct.TextColor3 = Palette.Mint
+	SplashPct.Text = "0x00 · 0%"
+	SplashPct.ZIndex = 29
+	SplashPct.Parent = SplashStage
+
+	local SPLASH_CELL_COUNT = 16
+	local SplashCellTrack = Instance.new("Frame")
+	SplashCellTrack.Position = UDim2.fromOffset(16, 224)
+	SplashCellTrack.Size = UDim2.new(1, -32, 0, 12)
+	SplashCellTrack.BackgroundColor3 = Palette.Card
+	SplashCellTrack.BorderSizePixel = 0
+	SplashCellTrack.ZIndex = 29
+	SplashCellTrack.Parent = SplashStage
+	Round(SplashCellTrack, 5)
+	Stroke(SplashCellTrack, Palette.Border, 1)
+
+	local SplashCells: { Frame } = {}
+	for c = 1, SPLASH_CELL_COUNT do
+		local cell = Instance.new("Frame")
+		cell.Position = UDim2.new((c - 1) / SPLASH_CELL_COUNT, 1, 0, 2)
+		cell.Size = UDim2.new(1 / SPLASH_CELL_COUNT, -2, 1, -4)
+		cell.BackgroundColor3 = Palette.Track
+		cell.BorderSizePixel = 0
+		cell.ZIndex = 30
+		cell.Parent = SplashCellTrack
+		Round(cell, 2)
+		table.insert(SplashCells, cell)
+	end
+
+	type BootLogRow = {
+		Row: Frame,
+		Stroke: UIStroke,
+		Icon: ImageLabel,
+		Label: TextLabel,
+		Tag: TextLabel,
+		Revealed: boolean,
+	}
+	local SplashRows: { BootLogRow } = {}
+
+	local SplashHint = Instance.new("TextLabel")
+	SplashHint.AnchorPoint = Vector2.new(0.5, 1)
+	SplashHint.Position = UDim2.new(0.5, 0, 1, -10)
+	SplashHint.Size = UDim2.new(1, -24, 0, 14)
+	SplashHint.BackgroundTransparency = 1
+	SplashHint.Font = Enum.Font.Code
+	SplashHint.TextSize = 9
+	SplashHint.TextColor3 = Color3.fromRGB(95, 102, 120)
+	SplashHint.Text = "[ TAP ANYWHERE TO BYPASS ]"
+	SplashHint.ZIndex = 29
+	SplashHint.Parent = SplashStage
+
+	local BootAnim = {
+		Active = false,
+		Elapsed = 0.0,
+		Duration = 1.05,
+		HeaderTitle = "INITIALIZING MODULES",
+		Lines = {} :: { string },
+	}
+
+	local function FinishBootSplash()
+		if not BootAnim.Active then
+			return
+		end
+		BootAnim.Active = false
+
+		SafeTween("SplashStageScale", CoreHubScale, SmoothInfo, { Scale = 1.18 })
+		for _, desc in ipairs(SplashStage:GetDescendants()) do
+			if desc:IsA("TextLabel") then
+				SafeTween(AllocTweenKey("SplashLbl"), desc, SmoothInfo, { TextTransparency = 1 })
+			elseif desc:IsA("ImageLabel") then
+				SafeTween(AllocTweenKey("SplashImg"), desc, SmoothInfo, { ImageTransparency = 1 })
+			elseif desc:IsA("Frame") then
+				SafeTween(AllocTweenKey("SplashFrm"), desc, SmoothInfo, { BackgroundTransparency = 1 })
+			elseif desc:IsA("UIStroke") then
+				SafeTween(AllocTweenKey("SplashStr"), desc, SmoothInfo, { Transparency = 1 })
+			end
+		end
+
+		SafeTween("TopShutterOpen", TopShutter, ShutterOpenInfo, {
+			Position = UDim2.new(0, 0, -0.56, 0),
+		})
+		SafeTween("BottomShutterOpen", BottomShutter, ShutterOpenInfo, {
+			Position = UDim2.new(0, 0, 1.06, 0),
+		})
+
+		task.delay(0.29, function()
+			if not BootAnim.Active and SplashOverlay.Parent then
+				SplashOverlay.Visible = false
+			end
+		end)
+	end
+
+	TrackConnection(SplashOverlay.Activated:Connect(function()
+		FinishBootSplash()
+	end))
+
+	TriggerBootSplash = function(headerTitle: string, lines: { string }, duration: number)
+		BootAnim.Active = true
+		BootAnim.Elapsed = 0.0
+		BootAnim.Duration = math.max(duration, 0.30)
+		BootAnim.HeaderTitle = headerTitle
+		BootAnim.Lines = lines
+
+		TopShutter.Position = UDim2.fromScale(0, 0)
+		BottomShutter.Position = UDim2.new(0, 0, 0.5, -2)
+		CoreHubScale.Scale = 0.85
+		SafeTween("SplashCoreIntro", CoreHubScale, SpringInfo, { Scale = 1.0 })
+
+		OuterReticleRing.BackgroundTransparency = 0.72
+		OuterReticleStroke.Transparency = 0
+		InnerReticleStroke.Transparency = 0.48
+		CoreHub.BackgroundTransparency = 0
+		CoreHubStroke.Transparency = 0
+		CoreCrosshair.ImageTransparency = 0
+		SplashBrandTitle.TextTransparency = 0
+		SplashSubPill.BackgroundTransparency = 0
+		SplashSubText.TextTransparency = 0
+		SplashStatus.TextTransparency = 0
+		SplashPct.TextTransparency = 0
+		SplashCellTrack.BackgroundTransparency = 0
+		SplashHint.TextTransparency = 0
+
+		for _, eqBar in ipairs(SplashEqBars) do
+			eqBar.BackgroundTransparency = 0.2
+		end
+		for _, cell in ipairs(SplashCells) do
+			cell.BackgroundTransparency = 0
+			cell.BackgroundColor3 = Palette.Track
+		end
+
+		for _, r in ipairs(SplashRows) do
+			r.Row:Destroy()
+		end
+		table.clear(SplashRows)
+
+		for i, lineText in ipairs(lines) do
+			local row = Instance.new("Frame")
+			row.Position = UDim2.fromOffset(16, 246 + (i - 1) * 28)
+			row.Size = UDim2.new(1, -32, 0, 22)
+			row.BackgroundColor3 = Palette.Card
+			row.BackgroundTransparency = 0.25
+			row.BorderSizePixel = 0
+			row.Visible = false
+			row.ZIndex = 29
+			row.Parent = SplashStage
+			Round(row, 6)
+			local rStroke = Stroke(row, Palette.Border, 1)
+
+			local ico = Instance.new("ImageLabel")
+			ico.AnchorPoint = Vector2.new(0, 0.5)
+			ico.Position = UDim2.new(0, 7, 0.5, 0)
+			ico.Size = UDim2.fromOffset(11, 11)
+			ico.BackgroundTransparency = 1
+			ico.Image = Icons.Scan
+			ico.ImageColor3 = Palette.Muted
+			ico.ScaleType = Enum.ScaleType.Fit
+			ico.ZIndex = 30
+			ico.Parent = row
+
+			local lbl = Instance.new("TextLabel")
+			lbl.Position = UDim2.fromOffset(23, 0)
+			lbl.Size = UDim2.new(1, -62, 1, 0)
+			lbl.BackgroundTransparency = 1
+			lbl.Font = Enum.Font.Code
+			lbl.TextSize = 9
+			lbl.TextXAlignment = Enum.TextXAlignment.Left
+			lbl.TextColor3 = Palette.Muted
+			lbl.Text = lineText
+			lbl.ZIndex = 30
+			lbl.Parent = row
+
+			local tag = Instance.new("TextLabel")
+			tag.AnchorPoint = Vector2.new(1, 0.5)
+			tag.Position = UDim2.new(1, -7, 0.5, 0)
+			tag.Size = UDim2.fromOffset(32, 14)
+			tag.BackgroundTransparency = 1
+			tag.Font = Enum.Font.Code
+			tag.TextSize = 9
+			tag.TextXAlignment = Enum.TextXAlignment.Right
+			tag.TextColor3 = Palette.Muted
+			tag.Text = "INIT"
+			tag.ZIndex = 30
+			tag.Parent = row
+
+			table.insert(SplashRows, {
+				Row = row,
+				Stroke = rStroke,
+				Icon = ico,
+				Label = lbl,
+				Tag = tag,
+				Revealed = false,
+			})
+		end
+
+		SplashOverlay.Visible = true
+	end
+
+	type TabData = {
+		Name: string,
+		Btn: TextButton,
+		Icon: ImageLabel,
+		Label: TextLabel,
+		Page: ScrollingFrame,
+		Accent: Color3,
+		FirstItem: GuiObject?,
+		Cards: { GuiObject },
+	}
+	local Tabs: { TabData } = {}
+	local ActiveTab = 1
+
+	local function ToggleMinimize(force: boolean?)
+		minimized = if force ~= nil then force else not minimized
+		minimizedIdleTime = 0.0
+		isMinimizedGhost = false
+		for _, t in ipairs(Tabs) do
+			t.Page.ScrollingEnabled = true
+		end
+		if minimized then
+			if BootAnim.Active then
+				FinishBootSplash()
+			end
+			HalftoneLayer.Visible = false
+			TelemetryBar.Visible = false
+			TabWrap.Visible = false
+			Body.Visible = false
+			Badge.Visible = false
+			Header.Size = UDim2.fromScale(1, 1)
+			Title.Size = UDim2.new(1, -64, 1, 0)
+			MinIcon.Image = Icons.Plus
+			ApplyMinimizedGhostState(false, false)
+		else
+			Header.Size = UDim2.new(1, 0, 0, 34)
+			Title.Size = UDim2.new(1, -104, 1, 0)
+			MinIcon.Image = Icons.Minus
+			SafeTween("ShellSize", ShellWrap, SpringInfo, { Size = FULL_SIZE })
+			SafeTween("ShellBg", Shell, GhostWakeInfo, {
+				BackgroundTransparency = 0,
+				BackgroundColor3 = Palette.Shell,
+			})
+			SafeTween("ShellStrokeGhost", ShellStroke, GhostWakeInfo, { Transparency = 0 })
+			TweenShadowState(1.0, 1.0, 1.0, SpringInfo)
+			SafeTween("TitleGhost", Title, GhostWakeInfo, { TextTransparency = 0 })
+			SafeTween("MinBtnGhost", MinBtn, GhostWakeInfo, { BackgroundTransparency = 0 })
+			SafeTween("MinIconGhost", MinIcon, GhostWakeInfo, { ImageTransparency = 0 })
+			SafeTween("StatusDotGhost", StatusDot, GhostWakeInfo, { BackgroundTransparency = 0 })
+			SafeTween("StatusRingGhost", StatusRing, GhostWakeInfo, { Transparency = 0.45 })
+			SafeTween("TopAuraGhost", TopAura, GhostWakeInfo, { BackgroundTransparency = 0.91 })
+			for i, bar in ipairs(CornerBracketBars) do
+				SafeTween("BracketGhost_" .. tostring(i), bar, GhostWakeInfo, { BackgroundTransparency = 0.35 })
+			end
+			task.delay(0.05, function()
+				if not minimized and Shell.Parent then
+					HalftoneLayer.Visible = true
+					TelemetryBar.Visible = true
+					TabWrap.Visible = true
+					Body.Visible = true
+					Badge.Visible = true
+				end
+			end)
+		end
+	end
+
+	TrackConnection(MinBtn.Activated:Connect(function()
+		ToggleMinimize()
+	end))
+
+	local function SelectTab(idx: number)
+		if #Tabs == 0 then
+			return
+		end
+		ActiveTab = ((idx - 1) % #Tabs) + 1
+		local count = #Tabs
+		local activeData = Tabs[ActiveTab]
+		ActiveAccentColor = activeData.Accent
+
+		TabPill.Size = UDim2.new(1 / count, -4, 1, -6)
+		TabPillScale.Scale = 0.86
+		SafeTween("TabPillScale", TabPillScale, JellyInfo, { Scale = 1.0 })
+		SafeTween("TabPillMove", TabPill, SpringInfo, {
+			Position = UDim2.new((ActiveTab - 1) / count, 2, 0, 3),
+			BackgroundColor3 = activeData.Accent,
+		})
+		SafeTween("TopAuraCol", TopAura, SmoothInfo, {
+			BackgroundColor3 = activeData.Accent,
+		})
+
+		for _, bar in ipairs(EqualizerBars) do
+			bar.BackgroundColor3 = activeData.Accent
+		end
+
+		local dotTint = activeData.Accent:Lerp(Palette.Ink, 0.45)
+		for _, dot in ipairs(HalftoneDots) do
+			dot.BackgroundColor3 = dotTint
+		end
+
+		ShellStrokeGrad.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0.0, activeData.Accent),
+			ColorSequenceKeypoint.new(0.5, Palette.Border),
+			ColorSequenceKeypoint.new(1.0, activeData.Accent),
+		})
+
+		for i, t in ipairs(Tabs) do
+			local on = (i == ActiveTab)
+			t.Page.Visible = on
+			t.Page.ScrollingEnabled = true
+			local targetCol = on and Color3.fromRGB(16, 18, 22) or Palette.Muted
+			SafeTween("TabLbl_" .. tostring(i), t.Label, SmoothInfo, {
+				TextColor3 = targetCol,
+			})
+			SafeTween("TabIco_" .. tostring(i), t.Icon, SmoothInfo, {
+				ImageColor3 = targetCol,
+			})
+			if on then
+				ScrambleText(t.Label, t.Name, 0.18)
+				for cardIdx, card in ipairs(t.Cards) do
+					local inner = card:FindFirstChild("InnerContent")
+					if inner and inner:IsA("GuiObject") then
+						inner.Position = UDim2.fromOffset(14, 0)
+						task.delay(math.min((cardIdx - 1) * 0.022, 0.16), function()
+							if inner.Parent and t.Page.Visible then
+								SafeTween("CardIn_" .. tostring(i) .. "_" .. tostring(cardIdx), inner, SpringInfo, {
+									Position = UDim2.fromOffset(0, 0),
+								})
+							end
+						end)
+					end
+				end
+			end
+		end
+
+		if not minimized and UserInputService.GamepadEnabled and activeData.FirstItem then
+			GuiService.SelectedObject = activeData.FirstItem
+		end
+	end
+
+	TrackConnection(UserInputService.InputBegan:Connect(function(input: InputObject, gp: boolean)
+		if input.KeyCode == Enum.KeyCode.RightShift or input.KeyCode == Enum.KeyCode.DPadDown then
+			if not gp or not minimized then
+				ToggleMinimize()
+			end
+		elseif not minimized and input.UserInputType == Enum.UserInputType.Gamepad1 then
+			if input.KeyCode == Enum.KeyCode.ButtonL1 then
+				SelectTab(ActiveTab - 1)
+			elseif input.KeyCode == Enum.KeyCode.ButtonR1 then
+				SelectTab(ActiveTab + 1)
+			elseif input.KeyCode == Enum.KeyCode.ButtonB then
+				ToggleMinimize(true)
+			end
+		end
+	end))
+
+	function PlayUI:Tab(name: string, iconAsset: string, totalTabs: number, accent: Color3)
+		local idx = #Tabs + 1
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(1 / totalTabs, 0, 1, 0)
+		btn.BackgroundTransparency = 1
+		btn.Text = ""
+		btn.ZIndex = 3
+		btn.Selectable = true
+		btn.Parent = TabBtnRow
+
+		local contentHolder = Instance.new("Frame")
+		contentHolder.Size = UDim2.fromScale(1, 1)
+		contentHolder.BackgroundTransparency = 1
+		contentHolder.Parent = btn
+
+		local hLayout = Instance.new("UIListLayout")
+		hLayout.FillDirection = Enum.FillDirection.Horizontal
+		hLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+		hLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+		hLayout.Padding = UDim.new(0, 4)
+		hLayout.Parent = contentHolder
+
+		local tabIcon = Instance.new("ImageLabel")
+		tabIcon.Size = UDim2.fromOffset(11, 11)
+		tabIcon.BackgroundTransparency = 1
+		tabIcon.Image = iconAsset
+		tabIcon.ImageColor3 = Palette.Muted
+		tabIcon.ScaleType = Enum.ScaleType.Fit
+		tabIcon.Parent = contentHolder
+
+		local tabLabel = Instance.new("TextLabel")
+		tabLabel.Size = UDim2.fromOffset(0, 16)
+		tabLabel.AutomaticSize = Enum.AutomaticSize.X
+		tabLabel.BackgroundTransparency = 1
+		tabLabel.Font = Enum.Font.GothamBold
+		tabLabel.TextSize = 10
+		tabLabel.TextColor3 = Palette.Muted
+		tabLabel.Text = name
+		tabLabel.Parent = contentHolder
+
+		local page = Instance.new("ScrollingFrame")
+		page.Size = UDim2.fromScale(1, 1)
+		page.BackgroundTransparency = 1
+		page.BorderSizePixel = 0
+		page.ScrollBarThickness = 2
+		page.ScrollBarImageColor3 = accent
+		page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		page.CanvasSize = UDim2.fromOffset(0, 0)
+		page.Visible = false
+		page.Parent = Body
+
+		local pad = Instance.new("UIPadding")
+		pad.PaddingLeft = UDim.new(0, 10)
+		pad.PaddingRight = UDim.new(0, 10)
+		pad.PaddingTop = UDim.new(0, 2)
+		pad.PaddingBottom = UDim.new(0, 10)
+		pad.Parent = page
+
+		local list = Instance.new("UIListLayout")
+		list.Padding = UDim.new(0, 6)
+		list.SortOrder = Enum.SortOrder.LayoutOrder
+		list.Parent = page
+
+		local td: TabData = {
+			Name = name,
+			Btn = btn,
+			Icon = tabIcon,
+			Label = tabLabel,
+			Page = page,
+			Accent = accent,
+			FirstItem = nil,
+			Cards = {},
+		}
+		table.insert(Tabs, td)
+
+		TrackConnection(btn.Activated:Connect(function()
+			SelectTab(idx)
+		end))
+
+		if idx == 1 then
+			SelectTab(1)
+		end
+
+		local order = 0
+		local function nextOrd(): number
+			order += 1
+			return order
+		end
+
+		local api = {}
+
+		function api:ColorSwatches(label: string, swatches: { SwatchOption }, initName: string, cb: (Color3, string) -> ())
+			local wrap = Instance.new("Frame")
+			wrap.LayoutOrder = nextOrd()
+			wrap.Size = UDim2.new(1, 0, 0, 34)
+			wrap.BackgroundColor3 = Palette.Card
+			wrap.BorderSizePixel = 0
+			wrap.Parent = page
+			Round(wrap, 8)
+			table.insert(td.Cards, wrap)
+
+			local inner = Instance.new("Frame")
+			inner.Name = "InnerContent"
+			inner.Size = UDim2.fromScale(1, 1)
+			inner.BackgroundTransparency = 1
+			inner.Parent = wrap
+
+			local lbl = Instance.new("TextLabel")
+			lbl.Position = UDim2.fromOffset(10, 0)
+			lbl.Size = UDim2.new(0.42, 0, 1, 0)
+			lbl.BackgroundTransparency = 1
+			lbl.Font = Enum.Font.GothamMedium
+			lbl.TextSize = 11
+			lbl.TextXAlignment = Enum.TextXAlignment.Left
+			lbl.TextColor3 = Palette.Ink
+			lbl.Text = label
+			lbl.Parent = inner
+
+			local row = Instance.new("Frame")
+			row.AnchorPoint = Vector2.new(1, 0.5)
+			row.Position = UDim2.new(1, -8, 0.5, 0)
+			row.Size = UDim2.fromOffset(#swatches * 22, 22)
+			row.BackgroundTransparency = 1
+			row.Parent = inner
+
+			local rLayout = Instance.new("UIListLayout")
+			rLayout.FillDirection = Enum.FillDirection.Horizontal
+			rLayout.Padding = UDim.new(0, 4)
+			rLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+			rLayout.HorizontalAlignment = Enum.HorizontalAlignment.Right
+			rLayout.Parent = row
+
+			local rings: { UIStroke } = {}
+			local scales: { UIScale } = {}
+			local selected = 1
+			for i, sw in ipairs(swatches) do
+				if sw.Name == initName then
+					selected = i
+					break
+				end
+			end
+
+			local function updateSwatches()
+				for i, st in ipairs(rings) do
+					local on = (i == selected)
+					SafeTween(AllocTweenKey("SwRing"), st, SmoothInfo, {
+						Thickness = on and 2.0 or 0.0,
+					})
+					SafeTween(AllocTweenKey("SwScale"), scales[i], SpringInfo, {
+						Scale = on and 1.12 or 0.92,
+					})
+				end
+			end
+
+			for i, sw in ipairs(swatches) do
+				local orb = Instance.new("TextButton")
+				orb.Size = UDim2.fromOffset(18, 18)
+				orb.BackgroundColor3 = sw.Color
+				orb.BorderSizePixel = 0
+				orb.Text = ""
+				orb.AutoButtonColor = false
+				orb.Selectable = true
+				orb.Parent = row
+				Round(orb, 99)
+
+				local st = Stroke(orb, Color3.fromRGB(255, 255, 255), (i == selected) and 2.0 or 0.0)
+				local sc = Instance.new("UIScale")
+				sc.Scale = (i == selected) and 1.12 or 0.92
+				sc.Parent = orb
+
+				table.insert(rings, st)
+				table.insert(scales, sc)
+
+				TrackConnection(orb.Activated:Connect(function()
+					selected = i
+					updateSwatches()
+					SpawnIconPop(inner, wrap.AbsoluteSize.X - 42, 6, sw.Color)
+					cb(sw.Color, sw.Name)
+				end))
+			end
+		end
+
+		function api:Toggle(label: string, init: boolean, cb: (boolean) -> ()): ToggleRef
+			local state = init
+			local rowKey = AllocTweenKey("Row")
+			local trackKey = AllocTweenKey("Track")
+			local knobKey = AllocTweenKey("Knob")
+			local scaleKey = AllocTweenKey("Scale")
+
+			local row = Instance.new("TextButton")
+			row.LayoutOrder = nextOrd()
+			row.Size = UDim2.new(1, 0, 0, 29)
+			row.BackgroundColor3 = Palette.Card
+			row.BorderSizePixel = 0
+			row.Text = ""
+			row.AutoButtonColor = false
+			row.ClipsDescendants = true
+			row.Selectable = true
+			row.Parent = page
+			Round(row, 8)
+			local rowStroke = Stroke(row, Palette.Card, 1)
+			table.insert(td.Cards, row)
+			if not td.FirstItem then
+				td.FirstItem = row
+			end
+
+			local inner = Instance.new("Frame")
+			inner.Name = "InnerContent"
+			inner.Size = UDim2.fromScale(1, 1)
+			inner.BackgroundTransparency = 1
+			inner.ZIndex = 2
+			inner.Parent = row
+
+			local hoverBar = Instance.new("Frame")
+			hoverBar.AnchorPoint = Vector2.new(0, 0.5)
+			hoverBar.Position = UDim2.new(0, 0, 0.5, 0)
+			hoverBar.Size = UDim2.fromOffset(2, 0)
+			hoverBar.BackgroundColor3 = accent
+			hoverBar.BorderSizePixel = 0
+			hoverBar.Parent = inner
+			Round(hoverBar, 2)
+
+			local lbl = Instance.new("TextLabel")
+			lbl.Position = UDim2.fromOffset(10, 0)
+			lbl.Size = UDim2.new(1, -66, 1, 0)
+			lbl.BackgroundTransparency = 1
+			lbl.Font = Enum.Font.GothamMedium
+			lbl.TextSize = 11
+			lbl.TextXAlignment = Enum.TextXAlignment.Left
+			lbl.Text = label
+			lbl.Parent = inner
+
+			local stateTag = Instance.new("TextLabel")
+			stateTag.AnchorPoint = Vector2.new(1, 0.5)
+			stateTag.Position = UDim2.new(1, -44, 0.5, 0)
+			stateTag.Size = UDim2.fromOffset(24, 14)
+			stateTag.BackgroundTransparency = 1
+			stateTag.Font = Enum.Font.Code
+			stateTag.TextSize = 9
+			stateTag.TextXAlignment = Enum.TextXAlignment.Right
+			stateTag.Text = state and "ON" or "OFF"
+			stateTag.Parent = inner
+
+			local track = Instance.new("Frame")
+			track.AnchorPoint = Vector2.new(1, 0.5)
+			track.Position = UDim2.new(1, -8, 0.5, 0)
+			track.Size = UDim2.fromOffset(32, 16)
+			track.BorderSizePixel = 0
+			track.Parent = inner
+			Round(track, 99)
+
+			local trackScale = Instance.new("UIScale")
+			trackScale.Scale = 1
+			trackScale.Parent = track
+
+			local knob = Instance.new("Frame")
+			knob.AnchorPoint = Vector2.new(0, 0.5)
+			knob.Size = UDim2.fromOffset(12, 12)
+			knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+			knob.BorderSizePixel = 0
+			knob.Parent = track
+			Round(knob, 99)
+
+			local function render(animate: boolean)
+				local targetTrack = state and accent or Palette.Track
+				local targetText = state and Palette.Ink or Palette.Muted
+				local targetKnobPos = state and UDim2.new(1, -14, 0.5, 0) or UDim2.new(0, 2, 0.5, 0)
+				local targetKnobCol = state and Color3.fromRGB(16, 18, 22) or Color3.fromRGB(215, 218, 228)
+
+				stateTag.Text = state and "ON" or "OFF"
+				stateTag.TextColor3 = state and accent or Color3.fromRGB(95, 98, 114)
+
+				if animate then
+					trackScale.Scale = 0.80
+					SafeTween(scaleKey, trackScale, JellyInfo, { Scale = 1.0 })
+					SafeTween(trackKey, track, SmoothInfo, { BackgroundColor3 = targetTrack })
+					SafeTween(rowKey .. "_lbl", lbl, SmoothInfo, { TextColor3 = targetText })
+					SafeTween(knobKey, knob, SpringInfo, {
+						Position = targetKnobPos,
+						BackgroundColor3 = targetKnobCol,
+					})
+					SpawnShockwave(row, state and accent or Palette.Muted)
+					if state then
+						SpawnIconPop(inner, row.AbsoluteSize.X - 36, 10, accent)
+					end
+				else
+					track.BackgroundColor3 = targetTrack
+					lbl.TextColor3 = targetText
+					knob.Position = targetKnobPos
+					knob.BackgroundColor3 = targetKnobCol
+				end
+			end
+			render(false)
+
+			TrackConnection(row.MouseEnter:Connect(function()
+				SafeTween(rowKey, row, SmoothInfo, { BackgroundColor3 = Palette.CardHover })
+				SafeTween(rowKey .. "_str", rowStroke, SmoothInfo, { Color = accent:Lerp(Palette.CardHover, 0.65) })
+				SafeTween(rowKey .. "_bar", hoverBar, SmoothInfo, { Size = UDim2.fromOffset(2, 14) })
+			end))
+			TrackConnection(row.MouseLeave:Connect(function()
+				SafeTween(rowKey, row, SmoothInfo, { BackgroundColor3 = Palette.Card })
+				SafeTween(rowKey .. "_str", rowStroke, SmoothInfo, { Color = Palette.Card })
+				SafeTween(rowKey .. "_bar", hoverBar, SmoothInfo, { Size = UDim2.fromOffset(2, 0) })
+			end))
+
+			TrackConnection(row.Activated:Connect(function()
+				state = not state
+				render(true)
+				cb(state)
+			end))
+
+			return {
+				Set = function(v: boolean)
+					if state ~= v then
+						state = v
+						render(true)
+					end
+				end,
+			}
+		end
+
+		function api:Slider(label: string, minV: number, maxV: number, step: number, init: number, suffix: string, cb: (number) -> ()): SliderRef
+			local cur = math.clamp(init, minV, maxV)
+			local thumbKey = AllocTweenKey("Thumb")
+			local badgeKey = AllocTweenKey("Badge")
+
+			local wrap = Instance.new("Frame")
+			wrap.LayoutOrder = nextOrd()
+			wrap.Size = UDim2.new(1, 0, 0, 44)
+			wrap.BackgroundColor3 = Palette.Card
+			wrap.BorderSizePixel = 0
+			wrap.ClipsDescendants = true
+			wrap.Active = true
+			wrap.Parent = page
+			Round(wrap, 8)
+			table.insert(td.Cards, wrap)
+
+			local inner = Instance.new("Frame")
+			inner.Name = "InnerContent"
+			inner.Size = UDim2.fromScale(1, 1)
+			inner.BackgroundTransparency = 1
+			inner.Parent = wrap
+
+			local titleLbl = Instance.new("TextLabel")
+			titleLbl.Position = UDim2.fromOffset(10, 5)
+			titleLbl.Size = UDim2.new(1, -68, 0, 16)
+			titleLbl.BackgroundTransparency = 1
+			titleLbl.Font = Enum.Font.GothamMedium
+			titleLbl.TextSize = 11
+			titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+			titleLbl.TextColor3 = Palette.Ink
+			titleLbl.Text = label
+			titleLbl.Parent = inner
+
+			local valBadge = Instance.new("TextLabel")
+			valBadge.AnchorPoint = Vector2.new(1, 0)
+			valBadge.Position = UDim2.new(1, -8, 0, 5)
+			valBadge.Size = UDim2.fromOffset(54, 16)
+			valBadge.BackgroundColor3 = Palette.Deep
+			valBadge.BorderSizePixel = 0
+			valBadge.Font = Enum.Font.Code
+			valBadge.TextSize = 10
+			valBadge.TextColor3 = accent
+			valBadge.Parent = inner
+			Round(valBadge, 5)
+
+			local badgeScale = Instance.new("UIScale")
+			badgeScale.Scale = 1
+			badgeScale.Parent = valBadge
+
+			local trackZone = Instance.new("Frame")
+			trackZone.Position = UDim2.fromOffset(6, 20)
+			trackZone.Size = UDim2.new(1, -12, 0, 22)
+			trackZone.BackgroundTransparency = 1
+			trackZone.Parent = inner
+
+			local barBg = Instance.new("Frame")
+			barBg.AnchorPoint = Vector2.new(0, 0.5)
+			barBg.Position = UDim2.new(0, 4, 0.5, 0)
+			barBg.Size = UDim2.new(1, -8, 0, 6)
+			barBg.BackgroundColor3 = Palette.Track
+			barBg.BorderSizePixel = 0
+			barBg.Parent = trackZone
+			Round(barBg, 99)
+
+			local fill = Instance.new("Frame")
+			fill.Size = UDim2.fromScale(0, 1)
+			fill.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+			fill.BorderSizePixel = 0
+			fill.Parent = barBg
+			Round(fill, 99)
+
+			local fillGrad = Instance.new("UIGradient")
+			fillGrad.Color = ColorSequence.new({
+				ColorSequenceKeypoint.new(0.0, accent:Lerp(Palette.Deep, 0.25)),
+				ColorSequenceKeypoint.new(1.0, accent),
+			})
+			fillGrad.Parent = fill
+
+			local thumb = Instance.new("Frame")
+			thumb.AnchorPoint = Vector2.new(0.5, 0.5)
+			thumb.Position = UDim2.fromScale(1, 0.5)
+			thumb.Size = UDim2.fromOffset(13, 13)
+			thumb.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+			thumb.BorderSizePixel = 0
+			thumb.Parent = fill
+			Round(thumb, 99)
+			Stroke(thumb, accent, 1.5)
+
+			local function fmt(v: number): string
+				if step >= 1 then
+					return tostring(math.floor(v + 0.5))
+				elseif step >= 0.1 then
+					return string.format("%.1f", v)
+				else
+					return string.format("%.2f", v)
+				end
+			end
+
+			local function set(v: number, fire: boolean)
+				local snapped = math.clamp(math.floor((v - minV) / step + 0.5) * step + minV, minV, maxV)
+				snapped = tonumber(fmt(snapped)) or snapped
+				local changed = (snapped ~= cur)
+				cur = snapped
+				local pct = math.clamp((cur - minV) / math.max(maxV - minV, 1e-4), 0, 1)
+				fill.Size = UDim2.fromScale(pct, 1)
+				valBadge.Text = fmt(cur) .. suffix
+				if changed and fire then
+					badgeScale.Scale = 1.16
+					SafeTween(badgeKey, badgeScale, SpringInfo, { Scale = 1.0 })
+				end
+				if fire then
+					cb(cur)
+				end
+			end
+			set(cur, false)
+
+			local drag: InputObject? = nil
+			local dragMode = "None"
+			local dragStartPos = Vector2.zero
+			local startedInTrack = false
+
+			local function applyX(x: number)
+				local rel = math.clamp((x - barBg.AbsolutePosition.X) / math.max(barBg.AbsoluteSize.X, 1), 0, 1)
+				set(minV + rel * (maxV - minV), true)
+			end
+
+			TrackConnection(wrap.InputBegan:Connect(function(input: InputObject)
+				if drag ~= nil then
+					return
+				end
+				local iType = input.UserInputType
+				if iType ~= Enum.UserInputType.MouseButton1 and iType ~= Enum.UserInputType.Touch then
+					return
+				end
+				if iType == Enum.UserInputType.Touch then
+					ActiveUITouches[input] = true
+				end
+
+				drag = input
+				dragStartPos = Vector2.new(input.Position.X, input.Position.Y)
+				startedInTrack = (dragStartPos.Y >= (trackZone.AbsolutePosition.Y - 2))
+
+				if iType == Enum.UserInputType.MouseButton1 then
+					dragMode = "Scrub"
+					SafeTween(thumbKey, thumb, SpringInfo, { Size = UDim2.fromOffset(17, 17) })
+					applyX(dragStartPos.X)
+				else
+					dragMode = "Pending"
+				end
+			end))
+
+			TrackConnection(UserInputService.InputChanged:Connect(function(input: InputObject)
+				if drag == nil then
+					return
+				end
+				local isMatch = (input == drag)
+					or (drag.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement)
+				if not isMatch then
+					return
+				end
+
+				local pos = Vector2.new(input.Position.X, input.Position.Y)
+				if dragMode == "Pending" then
+					local dx = math.abs(pos.X - dragStartPos.X)
+					local dy = math.abs(pos.Y - dragStartPos.Y)
+					if (dx + dy) >= 7 then
+						if dy > dx * 1.15 then
+							drag = nil
+							dragMode = "None"
+						else
+							dragMode = "Scrub"
+							page.ScrollingEnabled = false
+							SafeTween(thumbKey, thumb, SpringInfo, { Size = UDim2.fromOffset(17, 17) })
+							applyX(pos.X)
+						end
+					end
+				elseif dragMode == "Scrub" then
+					applyX(pos.X)
+				end
+			end))
+
+			TrackConnection(UserInputService.InputEnded:Connect(function(input: InputObject)
+				if input == drag then
+					if dragMode == "Pending" and startedInTrack then
+						applyX(dragStartPos.X)
+					elseif dragMode == "Scrub" then
+						SafeTween(thumbKey, thumb, SpringInfo, { Size = UDim2.fromOffset(13, 13) })
+					end
+					page.ScrollingEnabled = true
+					drag = nil
+					dragMode = "None"
+				end
+			end))
+
+			return {
+				Set = function(v: number)
+					set(v, false)
+				end,
+			}
+		end
+
+		function api:Cycle(label: string, opts: { string }, init: string, cb: (string) -> ())
+			local iCur = 1
+			for i, v in ipairs(opts) do
+				if v == init then
+					iCur = i
+					break
+				end
+			end
+			local rowKey = AllocTweenKey("CycleRow")
+			local pillKey = AllocTweenKey("CyclePill")
+
+			local row = Instance.new("TextButton")
+			row.LayoutOrder = nextOrd()
+			row.Size = UDim2.new(1, 0, 0, 29)
+			row.BackgroundColor3 = Palette.Card
+			row.BorderSizePixel = 0
+			row.Text = ""
+			row.AutoButtonColor = false
+			row.ClipsDescendants = true
+			row.Selectable = true
+			row.Parent = page
+			Round(row, 8)
+			table.insert(td.Cards, row)
+			if not td.FirstItem then
+				td.FirstItem = row
+			end
+
+			local inner = Instance.new("Frame")
+			inner.Name = "InnerContent"
+			inner.Size = UDim2.fromScale(1, 1)
+			inner.BackgroundTransparency = 1
+			inner.Parent = row
+
+			local leftLbl = Instance.new("TextLabel")
+			leftLbl.Position = UDim2.fromOffset(10, 0)
+			leftLbl.Size = UDim2.new(0.48, 0, 1, 0)
+			leftLbl.BackgroundTransparency = 1
+			leftLbl.Font = Enum.Font.GothamMedium
+			leftLbl.TextSize = 11
+			leftLbl.TextXAlignment = Enum.TextXAlignment.Left
+			leftLbl.TextColor3 = Palette.Ink
+			leftLbl.Text = label
+			leftLbl.Parent = inner
+
+			local pill = Instance.new("TextLabel")
+			pill.AnchorPoint = Vector2.new(1, 0.5)
+			pill.Position = UDim2.new(1, -8, 0.5, 0)
+			pill.Size = UDim2.fromOffset(96, 18)
+			pill.BackgroundColor3 = Palette.Deep
+			pill.BorderSizePixel = 0
+			pill.Font = Enum.Font.Code
+			pill.TextSize = 10
+			pill.TextColor3 = accent
+			pill.Text = "[" .. opts[iCur] .. "]"
+			pill.Parent = inner
+			Round(pill, 6)
+
+			local pillScale = Instance.new("UIScale")
+			pillScale.Scale = 1
+			pillScale.Parent = pill
+
+			TrackConnection(row.MouseEnter:Connect(function()
+				SafeTween(rowKey, row, SmoothInfo, { BackgroundColor3 = Palette.CardHover })
+			end))
+			TrackConnection(row.MouseLeave:Connect(function()
+				SafeTween(rowKey, row, SmoothInfo, { BackgroundColor3 = Palette.Card })
+			end))
+
+			TrackConnection(row.Activated:Connect(function()
+				iCur = (iCur % #opts) + 1
+				pillScale.Scale = 0.85
+				SafeTween(pillKey, pillScale, JellyInfo, { Scale = 1.0 })
+				ScrambleText(pill, "[" .. opts[iCur] .. "]", 0.22)
+				SpawnShockwave(row, accent)
+				SpawnIconPop(inner, row.AbsoluteSize.X - 48, 8, accent)
+				cb(opts[iCur])
+			end))
+		end
+
+		function api:Note(text: string)
+			local card = Instance.new("Frame")
+			card.LayoutOrder = nextOrd()
+			card.Size = UDim2.new(1, 0, 0, 0)
+			card.AutomaticSize = Enum.AutomaticSize.Y
+			card.BackgroundColor3 = Palette.Card
+			card.BorderSizePixel = 0
+			card.Parent = page
+			Round(card, 8)
+			table.insert(td.Cards, card)
+
+			local p = Instance.new("UIPadding")
+			p.PaddingLeft = UDim.new(0, 10)
+			p.PaddingRight = UDim.new(0, 10)
+			p.PaddingTop = UDim.new(0, 7)
+			p.PaddingBottom = UDim.new(0, 7)
+			p.Parent = card
+
+			local lbl = Instance.new("TextLabel")
+			lbl.Size = UDim2.new(1, 0, 0, 0)
+			lbl.AutomaticSize = Enum.AutomaticSize.Y
+			lbl.BackgroundTransparency = 1
+			lbl.Font = Enum.Font.Gotham
+			lbl.TextSize = 10
+			lbl.LineHeight = 1.22
+			lbl.TextWrapped = true
+			lbl.TextXAlignment = Enum.TextXAlignment.Left
+			lbl.TextColor3 = Palette.Muted
+			lbl.Text = text
+			lbl.Parent = card
+		end
+
+		return api
+	end
+
+	local eqAccum = 0.0
+	local sparkHistory = { 1, 1, 1, 1, 1, 1, 1, 1 }
+
+	StepUIAnimations = function(dt: number)
+		if not Shell.Parent then
+			return
+		end
+
+		if minimized then
+			if dragInput ~= nil or isPointerOverShell then
+				minimizedIdleTime = 0.0
+			else
+				minimizedIdleTime += dt
+				if minimizedIdleTime >= MINIMIZED_IDLE_DELAY and not isMinimizedGhost then
+					ApplyMinimizedGhostState(true, false)
+				end
+			end
+		end
+
+		local spinSpeed = (TargetInFOV ~= nil) and 115.0 or 28.0
+		ShellStrokeGrad.Rotation = (ShellStrokeGrad.Rotation + dt * spinSpeed) % 360
+
+		AuraPhase = (AuraPhase + dt * (TargetInFOV ~= nil and 0.42 or 0.22)) % 1.0
+		SmoothedAccentColor = SmoothedAccentColor:Lerp(ActiveAccentColor, ExpAlpha(dt, 6.0))
+		local baseH, baseS, baseV = SmoothedAccentColor:ToHSV()
+		local hueWave = math.sin(AuraPhase * math.pi * 2) * 0.14
+		local primaryHue = (baseH + hueWave) % 1.0
+		local secondaryHue = (baseH - hueWave + 0.14) % 1.0
+		local auraSat = math.clamp(baseS * 1.06 + 0.08, 0.50, 1.0)
+		local auraVal = math.clamp(baseV, 0.85, 1.0)
+		local primaryAuraCol = Color3.fromHSV(primaryHue, auraSat, auraVal)
+		local secondaryAuraCol = Color3.fromHSV(secondaryHue, auraSat, auraVal)
+		local hotCoreCol = primaryAuraCol:Lerp(Color3.fromRGB(255, 255, 255), 0.55 + PARTICLE_LIGHT_EMISSION * 0.17)
+		local emberTailCol = secondaryAuraCol:Lerp(Color3.fromRGB(25, 16, 20), 0.35 * (1.0 - PARTICLE_LIGHT_EMISSION))
+		local auraIntensity = if isMinimizedGhost then 0.28 elseif minimized then 0.72 else 1.0
+
+		for _, layer in ipairs(ShadowLayers) do
+			local mix = math.clamp(layer.AuraMix * auraIntensity, 0, 1)
+			layer.Frame.BackgroundColor3 = Color3.fromRGB(0, 0, 0):Lerp(primaryAuraCol, mix)
+		end
+
+		local spawnRate = if isMinimizedGhost
+			then 4.0
+			elseif minimized
+			then 13.0
+			elseif TargetInFOV ~= nil
+			then 30.0
+			else 21.0
+		local particleScale = if minimized then 0.74 else 1.0
+
+		AuraSpawnAccum += dt * spawnRate
+		while AuraSpawnAccum >= 1.0 do
+			AuraSpawnAccum -= 1.0
+			SpawnAuraFlame(particleScale, auraIntensity)
+		end
+
+		for i = #ActiveAuraParticles, 1, -1 do
+			local p = ActiveAuraParticles[i]
+			p.Age += dt
+			local lifeT = p.Age / p.Lifetime
+
+			if lifeT >= 1.0 then
+				p.Image.Visible = false
+				table.insert(AuraParticlePool, p.Image)
+				table.remove(ActiveAuraParticles, i)
+			else
+				local frameProgress = p.StartFrame + lifeT * p.FrameCount
+				local frameIdx = math.clamp(math.floor(frameProgress), 0, FLIPBOOK_TOTAL_FRAMES - 1)
+				if frameIdx ~= p.LastFrame then
+					p.LastFrame = frameIdx
+					ApplyFlipbookFrame(p.Image, frameIdx, p.MirrorX)
+				end
+
+				local curlX = math.sin(p.Age * p.WobbleFreq + p.WobblePhase) * p.WobbleAmp * lifeT
+				local curX = p.StartX + p.VelX * p.Age + curlX
+				local curY = p.StartY + p.VelY * p.Age
+
+				local growT = Smoothstep(0.0, 0.45, lifeT)
+				local curSize = p.StartSize + (p.EndSize - p.StartSize) * growT
+
+				local fadeIn = Smoothstep(0.0, 0.12, lifeT)
+				local fadeOut = (1.0 - Smoothstep(0.48, 1.0, lifeT)) ^ 1.25
+				local alpha = p.PeakAlpha * fadeIn * fadeOut
+
+				local flameCol: Color3
+				if lifeT < 0.24 then
+					flameCol = hotCoreCol:Lerp(primaryAuraCol, lifeT / 0.24)
+				elseif lifeT < 0.68 then
+					flameCol = primaryAuraCol:Lerp(secondaryAuraCol, (lifeT - 0.24) / 0.44)
+				else
+					flameCol = secondaryAuraCol:Lerp(emberTailCol, (lifeT - 0.68) / 0.32)
+				end
+
+				p.Image.Position = UDim2.fromOffset(curX, curY)
+				p.Image.Size = UDim2.fromOffset(curSize, curSize)
+				p.Image.Rotation = 0
+				p.Image.ImageColor3 = Color3.new(
+					flameCol.R * FLAME_BRIGHTNESS,
+					flameCol.G * FLAME_BRIGHTNESS,
+					flameCol.B * FLAME_BRIGHTNESS
+				)
+				p.Image.ImageTransparency = math.clamp(1.0 - alpha, 0.04, 1.0)
+			end
+		end
+
+		local dotSpawnRate = if isMinimizedGhost
+			then 5.0
+			elseif minimized
+			then 16.0
+			elseif TargetInFOV ~= nil
+			then 36.0
+			else 25.0
+
+		DotSpawnAccum += dt * dotSpawnRate
+		while DotSpawnAccum >= 1.0 do
+			DotSpawnAccum -= 1.0
+			SpawnDotParticle(particleScale, auraIntensity)
+		end
+
+		for i = #ActiveDotParticles, 1, -1 do
+			local d = ActiveDotParticles[i]
+			d.Age += dt
+			local lifeT = d.Age / d.Lifetime
+
+			if lifeT >= 1.0 then
+				d.Image.Visible = false
+				table.insert(DotParticlePool, d.Image)
+				table.remove(ActiveDotParticles, i)
+			else
+				local swayX = math.sin(d.Age * d.WobbleFreq + d.WobblePhase) * d.WobbleAmp * Smoothstep(0.0, 0.35, lifeT)
+				local curX = d.StartX + d.VelX * d.Age + swayX
+				local curY = d.StartY + d.VelY * d.Age - (d.Age * d.Age * 10.0)
+
+				local curSize = d.StartSize + (d.EndSize - d.StartSize) * Smoothstep(0.0, 1.0, lifeT)
+
+				local twinkle = 0.82 + 0.18 * math.sin(d.Age * d.TwinkleFreq + d.TwinklePhase)
+				local fadeIn = Smoothstep(0.0, 0.10, lifeT)
+				local fadeOut = (1.0 - Smoothstep(0.55, 1.0, lifeT)) ^ 1.35
+				local alpha = d.PeakAlpha * fadeIn * fadeOut * twinkle
+
+				local dotCol: Color3
+				if lifeT < 0.32 then
+					dotCol = hotCoreCol:Lerp(primaryAuraCol, lifeT / 0.32)
+				else
+					dotCol = primaryAuraCol:Lerp(secondaryAuraCol, (lifeT - 0.32) / 0.68)
+				end
+
+				local hdrCol = Color3.new(
+					dotCol.R * DOT_BRIGHTNESS,
+					dotCol.G * DOT_BRIGHTNESS,
+					dotCol.B * DOT_BRIGHTNESS
+				)
+
+				d.Image.Position = UDim2.fromOffset(curX, curY)
+				d.Image.Size = UDim2.fromOffset(curSize, curSize)
+				d.Image.Rotation = 0
+				if DotUsesNativeVector then
+					d.Image.BackgroundColor3 = hdrCol
+					d.Image.BackgroundTransparency = math.clamp(1.0 - alpha, 0.02, 1.0)
+				else
+					d.Image.ImageColor3 = hdrCol
+					d.Image.ImageTransparency = math.clamp(1.0 - alpha, 0.02, 1.0)
+				end
+			end
+		end
+
+		for lbl, job in pairs(ActiveScrambles) do
+			if not lbl.Parent then
+				ActiveScrambles[lbl] = nil
+				continue
+			end
+			job.Elapsed += dt
+			local progress = math.clamp(job.Elapsed / math.max(job.Duration, 1e-4), 0, 1)
+			if progress >= 1.0 then
+				lbl.Text = job.TargetText
+				ActiveScrambles[lbl] = nil
+			else
+				local len = #job.TargetText
+				local revealed = math.floor(progress * len)
+				local buf = table.create(len)
+				for i = 1, len do
+					local ch = string.sub(job.TargetText, i, i)
+					if i <= revealed or ch == " " then
+						buf[i] = ch
+					else
+						buf[i] = SCRAMBLE_CHARS[math.random(1, #SCRAMBLE_CHARS)]
+					end
+				end
+				lbl.Text = table.concat(buf)
+			end
+		end
+
+		if BootAnim.Active then
+			BootAnim.Elapsed += dt
+			local t = BootAnim.Elapsed
+			local pct = math.clamp(t / BootAnim.Duration, 0, 1)
+
+			-- Reticle rotation, expanding radar pulse, and laser scanline sweep
+			OuterReticleGrad.Rotation = (t * 210) % 360
+			OuterReticleRing.Rotation = (t * 48) % 360
+			InnerReticleRing.Rotation = (-t * 85) % 360
+			CoreCrosshair.Rotation = (1.0 - Smoothstep(0.0, 0.92, pct)) * 270
+
+			local pulseCycle = (t * 1.45) % 1.0
+			local pulseDiam = 38 + pulseCycle * 82
+			RadarPulseRing.Size = UDim2.fromOffset(pulseDiam, pulseDiam)
+			RadarPulseStroke.Transparency = 0.22 + pulseCycle * 0.78
+
+			local scanY = 0.5 + math.sin(t * 7.5) * 0.36
+			LaserScanLine.Position = UDim2.new(0.5, 0, scanY, 0)
+
+			-- Cipher decode on VIENXOR brand title
+			local brandTarget = "VIENXOR"
+			local brandProg = Smoothstep(0.0, 0.45, pct)
+			if brandProg >= 1.0 then
+				SplashBrandTitle.Text = brandTarget
+			else
+				local revealed = math.floor(brandProg * #brandTarget)
+				local bBuf = table.create(#brandTarget)
+				for cIdx = 1, #brandTarget do
+					if cIdx <= revealed then
+						bBuf[cIdx] = string.sub(brandTarget, cIdx, cIdx)
+					else
+						bBuf[cIdx] = SCRAMBLE_CHARS[math.random(1, #SCRAMBLE_CHARS)]
+					end
+				end
+				SplashBrandTitle.Text = table.concat(bBuf)
+			end
+
+			-- Flanking equalizer wave
+			for eqIdx, eqBar in ipairs(SplashEqBars) do
+				local wave = math.sin(t * 14.0 + eqIdx * 1.15) * 0.5 + 0.5
+				local hPx = math.floor(3 + wave * 11)
+				eqBar.Size = UDim2.fromOffset(3, hPx)
+			end
+
+			-- Segmented cell progress bar + hex memory telemetry
+			SplashStatus.Text = BootAnim.HeaderTitle
+			local hexVal = math.floor(pct * 255 + 0.5)
+			SplashPct.Text = string.format("0x%02X · %d%%", hexVal, math.floor(pct * 100 + 0.5))
+
+			local activeCellIdx = math.clamp(math.floor(pct * SPLASH_CELL_COUNT + 0.5), 0, SPLASH_CELL_COUNT)
+			for cIdx, cell in ipairs(SplashCells) do
+				if cIdx < activeCellIdx then
+					cell.BackgroundColor3 = Palette.Mint
+				elseif cIdx == activeCellIdx and pct > 0.01 then
+					cell.BackgroundColor3 = Color3.fromRGB(220, 255, 240)
+				else
+					cell.BackgroundColor3 = Palette.Track
+				end
+			end
+
+			-- Diagnostic subsystem rows with staggered slide-in & lock flash
+			local totalLines = #SplashRows
+			if totalLines > 0 then
+				local visibleCount = math.clamp(math.floor(pct * (totalLines + 0.7)), 1, totalLines)
+				for i = 1, totalLines do
+					local item = SplashRows[i]
+					if i <= visibleCount then
+						if not item.Revealed then
+							item.Revealed = true
+							item.Row.Visible = true
+							item.Row.Position = UDim2.fromOffset(28, 246 + (i - 1) * 28)
+							SafeTween("BootRowIn_" .. tostring(i), item.Row, SpringInfo, {
+								Position = UDim2.fromOffset(16, 246 + (i - 1) * 28),
+							})
+						end
+						local lineDone = (i < visibleCount) or (pct >= 0.94)
+						if lineDone then
+							item.Icon.Image = Icons.Check
+							item.Icon.ImageColor3 = Palette.Mint
+							item.Icon.Rotation = 0
+							item.Label.TextColor3 = Palette.Ink
+							item.Tag.Text = "OK"
+							item.Tag.TextColor3 = Palette.Mint
+							item.Stroke.Color = Palette.Mint:Lerp(Palette.Border, 0.55)
+						else
+							item.Icon.Image = Icons.Scan
+							item.Icon.ImageColor3 = Palette.Mint
+							item.Icon.Rotation = (t * 420) % 360
+							item.Label.TextColor3 = Palette.Muted
+							item.Tag.Text = "SYNC"
+							item.Tag.TextColor3 = Color3.fromRGB(165, 235, 200)
+							item.Stroke.Color = Palette.Border
+						end
+					else
+						item.Row.Visible = false
+					end
+				end
+			end
+
+			if pct >= 1.0 then
+				FinishBootSplash()
+			end
+		end
+
+		local anyEnabled = (Config.SlowdownEnabled or Config.MagnetEnabled)
+		if not anyEnabled then
+			TelemetryIcon.Image = Icons.Standby
+			TelemetryIcon.ImageColor3 = Palette.Muted
+			TelemetryIcon.Rotation = 0
+		elseif TargetInFOV ~= nil then
+			TelemetryIcon.Image = Icons.Crosshair
+			TelemetryIcon.ImageColor3 = Palette.Mint
+			TelemetryIcon.Rotation = 0
+		else
+			TelemetryIcon.Image = Icons.Scan
+			TelemetryIcon.ImageColor3 = Color3.fromRGB(165, 235, 200)
+			TelemetryIcon.Rotation = (TelemetryIcon.Rotation + dt * 180) % 360
+		end
+
+		eqAccum += dt
+		if eqAccum < (1 / 14) then
+			return
+		end
+		eqAccum = 0.0
+
+		local liveEnergy = math.max(
+			CamAssist.activityEnergy,
+			(TargetInFOV ~= nil and anyEnabled) and 0.65 or 0.05
+		)
+		local barLevel = math.clamp(math.floor(liveEnergy * 9.5 + 2.0), 2, 12)
+		table.remove(sparkHistory, 1)
+		table.insert(sparkHistory, barLevel)
+
+		for i = 1, 8 do
+			EqualizerBars[i].Size = UDim2.fromOffset(3, sparkHistory[i])
+		end
+
+		local fpsInt = math.floor(CamAssist.emaFPS + 0.5)
+		local slowInt = math.floor(CamAssist.activeSlowdown * 100 + 0.5)
+
+		if minimized then
+			if anyEnabled then
+				Title.Text = (TargetInFOV and ("LOCK -" .. tostring(slowInt) .. "% · " .. tostring(fpsInt) .. "fps") or ("vienxor · " .. tostring(fpsInt) .. "fps"))
+			else
+				Title.Text = "vienxor"
+			end
+			return
+		end
+
+		if anyEnabled and TargetInFOV ~= nil then
+			Badge.Text = Config.SlowdownEnabled and ("-" .. tostring(slowInt) .. "%") or "MAG"
+			Badge.TextColor3 = Palette.Mint
+		else
+			Badge.Text = "v21.2"
+			Badge.TextColor3 = Palette.Muted
+		end
+
+		if not anyEnabled then
+			TelemetryLeft.TextColor3 = Palette.Muted
+			TelemetryLeft.Text = "IDLE · " .. tostring(fpsInt) .. "fps"
+		elseif TargetInFOV ~= nil then
+			TelemetryLeft.TextColor3 = Palette.Mint
+			if Config.MagnetEnabled and Config.SlowdownEnabled then
+				TelemetryLeft.Text = "MAG -" .. tostring(slowInt) .. "% · " .. tostring(fpsInt) .. "fps"
+			elseif Config.MagnetEnabled then
+				TelemetryLeft.Text = "MAGNET · " .. tostring(fpsInt) .. "fps"
+			else
+				TelemetryLeft.Text = "SLOW -" .. tostring(slowInt) .. "% · " .. tostring(fpsInt) .. "fps"
+			end
+		else
+			TelemetryLeft.TextColor3 = Color3.fromRGB(165, 235, 200)
+			TelemetryLeft.Text = "SCAN · " .. tostring(fpsInt) .. "fps"
+		end
+	end
+
+	if TriggerBootSplash then
+		TriggerBootSplash("INITIALIZING SUBSYSTEMS", {
+			"CUSTOM_CAMERA_COMPAT",
+			"80%_SENS_DAMPENER",
+			"PREDICTIVE_MAGNET",
+			"GLASS_PIERCE_RAYCAST",
+		}, 1.05)
+	end
+end
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- POPULATE THE 4 TABS (MAGNET & SLOWDOWN, SEPARATED ESP, CIRCLE, INFO)
+-- ═════════════════════════════════════════════════════════════════════════════
+local MagnetTab = PlayUI:Tab("Magnet", Icons.Crosshair, 4, Color3.fromRGB(85, 240, 165))
+local ESPTab = PlayUI:Tab("ESP", Icons.Eye, 4, Color3.fromRGB(102, 204, 255))
+local CircleTab = PlayUI:Tab("Circle", Icons.Aperture, 4, Color3.fromRGB(255, 110, 120))
+local InfoTab = PlayUI:Tab("Info", Icons.Info, 4, Color3.fromRGB(255, 210, 90))
+
+local SwatchList: { SwatchOption } = {
+	{ Name = "Red", Color = Color3.fromRGB(255, 64, 78) },
+	{ Name = "White", Color = Color3.fromRGB(255, 255, 255) },
+	{ Name = "Mint", Color = Color3.fromRGB(85, 240, 165) },
+	{ Name = "Sky", Color = Color3.fromRGB(102, 204, 255) },
+	{ Name = "Gold", Color = Color3.fromRGB(255, 210, 90) },
+	{ Name = "Violet", Color = Color3.fromRGB(178, 120, 255) },
+}
+
+local function RefreshHeaderLiveState()
+	local active = (Config.SlowdownEnabled or Config.MagnetEnabled)
+	if SetHeaderLiveState then
+		SetHeaderLiveState(active)
+	end
+	if not active then
+		TargetInFOV = nil
+	end
+end
+
+MagnetTab:Toggle("Enable 80% Slowdown", Config.SlowdownEnabled, function(v: boolean)
+	Config.SlowdownEnabled = v
+	RefreshHeaderLiveState()
+end)
+
+MagnetTab:Toggle("Enable Magnet Pull", Config.MagnetEnabled, function(v: boolean)
+	Config.MagnetEnabled = v
+	RefreshHeaderLiveState()
+end)
+
+MagnetTab:Toggle("Target Prediction", Config.PredictionEnabled, function(v: boolean)
+	Config.PredictionEnabled = v
+end)
+
+MagnetTab:Slider("Prediction Factor", 0, 1, 0.01, Config.PredictionFactor, "", function(v: number)
+	Config.PredictionFactor = math.clamp(v, 0, 1)
+end)
+
+MagnetTab:Toggle("Show Lead Dot", Config.ShowPredictionDot, function(v: boolean)
+	Config.ShowPredictionDot = v
+end)
+
+MagnetTab:Slider("Slowdown Strength", 0, 95, 5, Config.SlowdownPct, "%", function(v: number)
+	Config.SlowdownPct = math.clamp(v, 0, 95)
+end)
+
+MagnetTab:Slider("Magnet Pull", 0, 100, 5, Config.MagnetStrength, "%", function(v: number)
+	Config.MagnetStrength = math.clamp(v, 0, 100)
+end)
+
+MagnetTab:Slider("Base Circle Radius", 10, 500, 5, Config.FOVRadius, "px", function(v: number)
+	Config.FOVRadius = math.clamp(v, 10, 500)
+	TargetInFOV = nil
+end)
+
+MagnetTab:Cycle("Target Bodypart", { "Head", "HumanoidRootPart" }, Config.TargetPart, function(partName: string)
+	Config.TargetPart = partName
+	TargetInFOV = nil
+end)
+
+MagnetTab:Toggle("Wall Check", Config.WallCheck, function(v: boolean)
+	Config.WallCheck = v
+	TargetInFOV = nil
+end)
+
+MagnetTab:Toggle("Team Check", Config.TeamCheck, function(v: boolean)
+	Config.TeamCheck = v
+	TargetInFOV = nil
+end)
+
+MagnetTab:Toggle("Bot / NPC Detection", Config.BotDetection, function(v: boolean)
+	Config.BotDetection = v
+	TargetInFOV = nil
+	if v then
+		InitialBotScan()
+	else
+		table.clear(TrackedBots)
+	end
+end)
+
+local ESPRefs = {
+	Master = nil :: ToggleRef?,
+	Box = nil :: ToggleRef?,
+	Tracer = nil :: ToggleRef?,
+	Name = nil :: ToggleRef?,
+}
+
+local function SyncESPMasterFromSubToggle(subEnabled: boolean)
+	if subEnabled and not Config.ESPEnabled then
+		Config.ESPEnabled = true
+		if ESPRefs.Master then
+			ESPRefs.Master.Set(true)
+		end
+	elseif not subEnabled and not (Config.ESPBox or Config.ESPTracer or Config.ESPName) then
+		Config.ESPEnabled = false
+		ClearAllESP()
+		if ESPRefs.Master then
+			ESPRefs.Master.Set(false)
+		end
+	end
+end
+
+ESPRefs.Master = ESPTab:Toggle("Enable ESP", Config.ESPEnabled, function(v: boolean)
+	Config.ESPEnabled = v
+	if v then
+		if not (Config.ESPBox or Config.ESPTracer or Config.ESPName) then
+			Config.ESPBox = true
+			Config.ESPName = true
+			if ESPRefs.Box then
+				ESPRefs.Box.Set(true)
+			end
+			if ESPRefs.Name then
+				ESPRefs.Name.Set(true)
+			end
+		end
+	else
+		ClearAllESP()
+	end
+end)
+
+ESPRefs.Box = ESPTab:Toggle("ESP Box", Config.ESPBox, function(v: boolean)
+	Config.ESPBox = v
+	SyncESPMasterFromSubToggle(v)
+end)
+
+ESPRefs.Tracer = ESPTab:Toggle("ESP Tracer", Config.ESPTracer, function(v: boolean)
+	Config.ESPTracer = v
+	SyncESPMasterFromSubToggle(v)
+end)
+
+ESPRefs.Name = ESPTab:Toggle("ESP Name", Config.ESPName, function(v: boolean)
+	Config.ESPName = v
+	SyncESPMasterFromSubToggle(v)
+end)
+
+ESPTab:Toggle("ESP Team Check", Config.ESPTeamCheck, function(v: boolean)
+	Config.ESPTeamCheck = v
+end)
+
+ESPTab:ColorSwatches("ESP Color", SwatchList, "White", function(col: Color3)
+	Config.ESPColor = col
+end)
+
+CircleTab:Toggle("Show Red Circle", Config.FOVVisible, function(v: boolean)
+	Config.FOVVisible = v
+end)
+
+CircleTab:Toggle("Scale Radius by FOV", Config.FOVScaleByCam, function(v: boolean)
+	Config.FOVScaleByCam = v
+end)
+
+CircleTab:ColorSwatches("Circle Color", SwatchList, "Red", function(col: Color3)
+	Config.FOVColor = col
+end)
+
+InfoTab:Note("1. Live Telemetry & Controls: Monitor active slowdown and magnet lock states in the top telemetry bar, and fine-tune slowdown, magnet pull, and prediction factor sliders directly in the Magnet tab.")
+InfoTab:Note("2. Smart Wall Check & Dynamic FOV: Wall Check only blocks opaque, collidable walls—piercing transparent parts and glass. Dynamic FOV scales the circle radius automatically when zooming.")
+InfoTab:Note("3. Controls & HUD Sleep: Drag header to move GUI, tap the top-right minimize button or press RightShift / D-Pad Down to minimize. Leaving the minimized pill untouched for 5 seconds puts it into low-profile Ghost Mode until hovered or tapped.")
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- FRAME LOOP (BOUND AT LAST RENDER PRIORITY FOR CUSTOM CAMERA COMPATIBILITY)
+-- ═════════════════════════════════════════════════════════════════════════════
+local IsRenderBound = false
+
+local function OnRenderStep(dt: number)
+	local cam = GetActiveCamera()
+	if not cam then
+		if StepUIAnimations then
+			StepUIAnimations(dt)
+		end
+		return
+	end
+
+	local radius = ComputeEffectiveFOVRadius(cam, dt)
+	local anyAssistActive = (Config.SlowdownEnabled or Config.MagnetEnabled)
+
+	FOVCircle.Visible = Config.FOVVisible and not IsLocalPlayerDead
+	if FOVCircle.Visible then
+		local diam = math.clamp(radius * 2, 20, 2400)
+		FOVCircle.Size = UDim2.fromOffset(diam, diam)
+		FOVCircle.Position = UDim2.fromOffset(cam.ViewportSize.X * 0.5, cam.ViewportSize.Y * 0.5)
+		local locked = (anyAssistActive and TargetInFOV ~= nil)
+		FOVStroke.Color = locked and Config.FOVColor:Lerp(Color3.fromRGB(255, 255, 255), 0.28) or Config.FOVColor
+		FOVStroke.Thickness = locked and 1.8 or 1.5
+		FOVCircle.BackgroundColor3 = Config.FOVColor
+	end
+
+	if anyAssistActive and not IsLocalPlayerDead then
+		TargetScanTimer -= dt
+		if TargetScanTimer <= 0 then
+			TargetScanTimer = TARGET_SCAN_INTERVAL
+			TargetInFOV = FindTargetInsideCircle(cam, radius, TargetInFOV)
+		elseif TargetInFOV then
+			local pt = SafePos(TargetInFOV.Position)
+			local char, hum = FindOwningCharacter(TargetInFOV)
+			if not pt or not char or not hum or hum.Health <= 0 or hum:GetState() == Enum.HumanoidStateType.Dead then
+				TargetInFOV = nil
+			else
+				local sp, onScreen = cam:WorldToViewportPoint(pt)
+				local vp = cam.ViewportSize
+				if not onScreen or sp.Z <= 0 then
+					TargetInFOV = nil
+				else
+					local dist = math.sqrt((sp.X - vp.X * 0.5) ^ 2 + (sp.Y - vp.Y * 0.5) ^ 2)
+					if dist > radius then
+						TargetInFOV = nil
+					end
+				end
+			end
+		end
+	else
+		TargetInFOV = nil
+	end
+
+	StepCameraSlowdownAndMagnet(cam, dt, TargetInFOV, radius)
+
+	if StepUIAnimations then
+		StepUIAnimations(dt)
+	end
+
+	if Config.PredictionEnabled and Config.ShowPredictionDot and anyAssistActive and TargetInFOV ~= nil and CamAssist.predictedWorldPos and not IsLocalPlayerDead then
+		local predSP, predOnScreen = cam:WorldToViewportPoint(CamAssist.predictedWorldPos)
+		if predOnScreen and IsFinite(predSP.X) and IsFinite(predSP.Y) and predSP.Z > 0 then
+			PredictionDot.Position = UDim2.fromOffset(predSP.X, predSP.Y)
+			PredictionDot.Visible = true
+		else
+			PredictionDot.Visible = false
+		end
+	else
+		PredictionDot.Visible = false
+	end
+
+	StepESP(cam)
+end
+
+local function BindRenderLoop()
+	if IsRenderBound then
+		return
+	end
+	IsRenderBound = true
+	RunService:BindToRenderStep(RENDER_STEP_NAME, RENDER_PRIORITY, OnRenderStep)
+end
+
+local function UnbindRenderLoop()
+	if not IsRenderBound then
+		return
+	end
+	IsRenderBound = false
+	pcall(function()
+		RunService:UnbindFromRenderStep(RENDER_STEP_NAME)
+	end)
+end
+
+BindRenderLoop()
+
+TrackConnection(script:GetPropertyChangedSignal("Enabled"):Connect(function()
+	if script.Enabled then
+		CamAssist_Reset()
+		SmoothedFOVScale = 1.0
+		BindRenderLoop()
+	else
+		UnbindRenderLoop()
+		TargetInFOV = nil
+		CamAssist_Reset()
+		ClearCameraAssistAttributes(ActiveCamera)
+		ClearAllESP()
+		FOVCircle.Visible = false
+		PredictionDot.Visible = false
+	end
+end))
+
+script.Destroying:Connect(function()
+	UnbindRenderLoop()
+	DisconnectLocalCharConns()
+	ClearCameraAssistAttributes(ActiveCamera)
+	DestroyPooledESP()
+	table.clear(PlayerCharacters)
+	table.clear(TrackedBots)
+	table.clear(RigPartCache)
+	table.clear(ActiveUITouches)
+	for _, conn in ipairs(CleanupConnections) do
+		conn:Disconnect()
+	end
+	for _, inst in ipairs(CleanupInstances) do
+		if inst and inst.Parent then
+			inst:Destroy()
+		end
+	end
+end)
